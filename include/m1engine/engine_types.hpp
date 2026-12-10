@@ -8,6 +8,11 @@
 
 namespace m1engine {
 
+using token_id = std::uint32_t;
+using seq_id = std::uint32_t;
+using layer_id = std::uint16_t;
+using expert_id = std::uint16_t;
+
 inline constexpr std::size_t kPageSize = 4096;
 inline constexpr std::size_t kNumTrunkLayers = 40;
 inline constexpr std::size_t kExpertsPerLayer = 256;
