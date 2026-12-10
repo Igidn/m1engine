@@ -3,9 +3,7 @@
 Bare-metal C++20 / Objective-C++ / Metal inference engine targeting
 Qwen4-35B-A3B on an 8 GB M1 MacBook Air.
 
-This repository is currently a buildable scaffold. Design notes and baseline
-measurements are kept locally in `.docs/` and are intentionally untracked
-during implementation.
+This repository is currently a buildable scaffold.
 
 ## Layout
 
