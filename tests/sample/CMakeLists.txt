@@ -1,0 +1,1 @@
+m1engine_add_test(test_sampler SOURCES test_sampler.cpp LINK_LIBRARIES m1engine_sample)
