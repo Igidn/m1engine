@@ -1,0 +1,1 @@
+m1engine_add_test(test_pager SOURCES test_pager.cpp LINK_LIBRARIES m1engine_io)
