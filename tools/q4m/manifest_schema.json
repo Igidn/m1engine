@@ -1,0 +1,206 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "m1engine/q4m/manifest.schema.json",
+  "title": "m1engine .q4m bundle manifest (manifest.json), schema version 1",
+  "description": "Shared schema for the packed bundle manifest emitted by tools/q4m/manifest.py and read by include/m1engine/io/manifest.hpp. This file is documentation/machine-readable schema only; neither side loads it at runtime. The C++ reader enforces these constraints plus the cross-field invariants listed in manifest.py. MIXED EXPERT QUANTS: gate, up and down slices of one expert may have different quant types, varying by layer. The 24-byte binary expert_index.bin record's quant_type is defined as the GATE slice's quant (engine enum value), and so is each experts[] entry's \"quant\". Per-slice quants and byte counts live in experts[] as gate_quant/up_quant/down_quant and gate_bytes/up_bytes/down_bytes. Readers must never treat \"quant\" as describing all three slices.",
+  "type": "object",
+  "required": [
+    "version",
+    "page_size",
+    "files",
+    "expert_record",
+    "tensors",
+    "experts",
+    "ple",
+    "totals",
+    "architecture"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "version": {"const": 1},
+    "page_size": {"const": 4096},
+    "files": {
+      "type": "object",
+      "description": "Exact byte size of each of the four bundle files. Exactly these four keys.",
+      "required": ["core_resident.bin", "experts_4k.bin", "expert_index.bin", "engram_ple.bin"],
+      "additionalProperties": false,
+      "properties": {
+        "core_resident.bin": {"$ref": "#/$defs/fileEntry"},
+        "experts_4k.bin": {"$ref": "#/$defs/fileEntry"},
+        "expert_index.bin": {"$ref": "#/$defs/fileEntry"},
+        "engram_ple.bin": {"$ref": "#/$defs/fileEntry"}
+      }
+    },
+    "expert_record": {
+      "type": "object",
+      "required": ["size", "format", "fields", "quant_type", "quant_by_name"],
+      "additionalProperties": false,
+      "properties": {
+        "size": {"const": 24},
+        "format": {"const": "<QIHHHHI"},
+        "fields": {
+          "type": "array",
+          "description": "Little-endian 24-byte record layout: offset u64 @0, bytes u32 @8, quant_type u16 @12, flags u16 @14, layer u16 @16, expert u16 @18, reserved u32 @20 (always 0).",
+          "items": {"type": "object"}
+        },
+        "quant_type": {
+          "type": "string",
+          "description": "LOUDLY: the binary record's quant_type is the engine enum value of the GATE slice's quant only. Gate/up/down quants differ within an expert and vary by layer; use experts[].up_quant and experts[].down_quant for the other slices."
+        },
+        "quant_by_name": {
+          "type": "object",
+          "description": "GGUF quant name -> engine enum value (QuantType in engine_types.hpp). Must match exactly.",
+          "required": ["Unknown", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_S", "IQ4_XS", "IQ4_NL", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "BF16"],
+          "additionalProperties": false,
+          "properties": {
+            "Unknown": {"const": 0},
+            "IQ2_XXS": {"const": 1},
+            "IQ2_XS": {"const": 2},
+            "IQ2_S": {"const": 3},
+            "IQ3_S": {"const": 4},
+            "IQ4_XS": {"const": 5},
+            "IQ4_NL": {"const": 6},
+            "Q4_K": {"const": 7},
+            "Q5_K": {"const": 8},
+            "Q6_K": {"const": 9},
+            "Q8_0": {"const": 10},
+            "BF16": {"const": 11}
+          }
+        }
+      }
+    },
+    "tensors": {
+      "type": "array",
+      "description": "One entry per source tensor. Whole tensors sit at a 4 KiB-aligned offset in their file. A stacked trunk-expert tensor entry instead points at expert 0's slice (offset = expert0.offset + slice_offset_in_record, bytes = slice_bytes) and carries stacked_experts/slice_bytes/slice_offset_in_record; expert e's slice is at experts[e].offset + slice_offset_in_record in experts_4k.bin.",
+      "items": {"$ref": "#/$defs/tensor"}
+    },
+    "experts": {
+      "type": "array",
+      "description": "One entry per routed trunk expert, layer-major (global_id ascending, offset ascending and cumulative). Exactly the entries decoded from expert_index.bin, plus the per-slice gate/up/down quants and byte counts that the 24-byte record cannot express. \"quant\" equals gate_quant.",
+      "items": {"$ref": "#/$defs/expert"}
+    },
+    "ple": {"$ref": "#/$defs/ple"},
+    "totals": {
+      "type": "object",
+      "required": ["bytes_by_class", "bytes_by_file", "tensor_count"],
+      "additionalProperties": false,
+      "properties": {
+        "bytes_by_class": {
+          "type": "object",
+          "description": "Logical payload bytes per tensor class. For a stacked expert tensor this is slice_bytes * stacked_experts, not the entry bytes.",
+          "required": ["Resident", "Mtp", "Expert", "Ple", "Rope", "Other"],
+          "additionalProperties": false,
+          "properties": {
+            "Resident": {"$ref": "#/$defs/nonNegativeInteger"},
+            "Mtp": {"$ref": "#/$defs/nonNegativeInteger"},
+            "Expert": {"$ref": "#/$defs/nonNegativeInteger"},
+            "Ple": {"$ref": "#/$defs/nonNegativeInteger"},
+            "Rope": {"$ref": "#/$defs/nonNegativeInteger"},
+            "Other": {"$ref": "#/$defs/nonNegativeInteger"}
+          }
+        },
+        "bytes_by_file": {
+          "type": "object",
+          "description": "Exact file sizes; must equal the files block.",
+          "required": ["core_resident.bin", "experts_4k.bin", "expert_index.bin", "engram_ple.bin"],
+          "additionalProperties": false,
+          "properties": {
+            "core_resident.bin": {"$ref": "#/$defs/nonNegativeInteger"},
+            "experts_4k.bin": {"$ref": "#/$defs/nonNegativeInteger"},
+            "expert_index.bin": {"$ref": "#/$defs/nonNegativeInteger"},
+            "engram_ple.bin": {"$ref": "#/$defs/nonNegativeInteger"}
+          }
+        },
+        "tensor_count": {"$ref": "#/$defs/nonNegativeInteger"}
+      }
+    },
+    "architecture": {
+      "type": "object",
+      "required": ["block_count", "expert_count", "active_experts", "q_heads", "kv_heads", "head_dim", "qsa_layers", "deltanet_layers", "vocab_size", "split_count"],
+      "additionalProperties": false,
+      "properties": {
+        "block_count": {"anyOf": [{"$ref": "#/$defs/nonNegativeInteger"}, {"type": "null"}]},
+        "expert_count": {"anyOf": [{"$ref": "#/$defs/nonNegativeInteger"}, {"type": "null"}]},
+        "active_experts": {"anyOf": [{"$ref": "#/$defs/nonNegativeInteger"}, {"type": "null"}]},
+        "q_heads": {"anyOf": [{"$ref": "#/$defs/nonNegativeInteger"}, {"type": "null"}]},
+        "kv_heads": {"anyOf": [{"$ref": "#/$defs/nonNegativeInteger"}, {"type": "null"}]},
+        "head_dim": {"anyOf": [{"$ref": "#/$defs/nonNegativeInteger"}, {"type": "null"}]},
+        "qsa_layers": {"anyOf": [{"$ref": "#/$defs/nonNegativeInteger"}, {"type": "null"}]},
+        "deltanet_layers": {"anyOf": [{"$ref": "#/$defs/nonNegativeInteger"}, {"type": "null"}]},
+        "vocab_size": {"anyOf": [{"$ref": "#/$defs/nonNegativeInteger"}, {"type": "null"}]},
+        "split_count": {"anyOf": [{"$ref": "#/$defs/nonNegativeInteger"}, {"type": "null"}]}
+      }
+    }
+  },
+  "$defs": {
+    "nonNegativeInteger": {"type": "integer", "minimum": 0},
+    "fileEntry": {
+      "type": "object",
+      "required": ["bytes"],
+      "additionalProperties": false,
+      "properties": {
+        "bytes": {"$ref": "#/$defs/nonNegativeInteger"}
+      }
+    },
+    "tensor": {
+      "type": "object",
+      "required": ["name", "class", "quant", "shape", "file", "offset", "bytes", "layer"],
+      "additionalProperties": true,
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "class": {"enum": ["Resident", "Mtp", "Expert", "Ple", "Rope", "Other"]},
+        "quant": {"type": "string", "minLength": 1, "description": "GGUF quant name, e.g. F32 for norms. Not restricted to the engine enum; the C++ TensorDesc keeps this name authoritative and maps to QuantType::Unknown when unrepresentable."},
+        "shape": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {"type": "integer", "minimum": 1},
+          "description": "Outermost-first dimensions as stored logically (expert axis outermost for stacked tensors)."
+        },
+        "file": {"enum": ["core_resident.bin", "experts_4k.bin", "expert_index.bin", "engram_ple.bin"]},
+        "offset": {"$ref": "#/$defs/nonNegativeInteger"},
+        "bytes": {"$ref": "#/$defs/nonNegativeInteger"},
+        "layer": {
+          "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
+          "description": "Block index 0..block_count-1, or null for a global tensor (C++ kGlobalLayer = 0xFFFF)."
+        },
+        "stacked_experts": {"$ref": "#/$defs/nonNegativeInteger"},
+        "slice_bytes": {"$ref": "#/$defs/nonNegativeInteger"},
+        "slice_offset_in_record": {"$ref": "#/$defs/nonNegativeInteger"}
+      }
+    },
+    "expert": {
+      "type": "object",
+      "required": ["layer", "expert", "global_id", "offset", "bytes", "quant", "flags", "gate_quant", "up_quant", "down_quant", "gate_bytes", "up_bytes", "down_bytes", "unpadded_bytes"],
+      "additionalProperties": false,
+      "properties": {
+        "layer": {"type": "integer", "minimum": 0},
+        "expert": {"type": "integer", "minimum": 0},
+        "global_id": {"type": "integer", "minimum": 0},
+        "offset": {"$ref": "#/$defs/nonNegativeInteger", "description": "4 KiB-aligned offset in experts_4k.bin; equals the cumulative padded offset of this record."},
+        "bytes": {"$ref": "#/$defs/nonNegativeInteger", "description": "Padded record length: align_up(unpadded_bytes, 4096)."},
+        "quant": {"type": "string", "description": "GATE slice quant name. Equal to gate_quant; the 24-byte record's quant_type is this slice's engine enum value. NOT the quant of the up/down slices."},
+        "flags": {"const": 0},
+        "gate_quant": {"type": "string"},
+        "up_quant": {"type": "string", "description": "Up slice quant; may differ from gate_quant and from other layers."},
+        "down_quant": {"type": "string", "description": "Down slice quant; may differ from gate_quant/up_quant and from other layers."},
+        "gate_bytes": {"$ref": "#/$defs/nonNegativeInteger"},
+        "up_bytes": {"$ref": "#/$defs/nonNegativeInteger"},
+        "down_bytes": {"$ref": "#/$defs/nonNegativeInteger"},
+        "unpadded_bytes": {"$ref": "#/$defs/nonNegativeInteger", "description": "gate_bytes + up_bytes + down_bytes."}
+      }
+    },
+    "ple": {
+      "type": "object",
+      "required": ["tensor", "rows", "row_bytes", "rows_per_page", "pages", "bytes"],
+      "additionalProperties": false,
+      "properties": {
+        "tensor": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "rows": {"$ref": "#/$defs/nonNegativeInteger"},
+        "row_bytes": {"const": 72},
+        "rows_per_page": {"const": 56},
+        "pages": {"description": "ceil(rows / 56), 0 when rows is 0.", "type": "integer", "minimum": 0},
+        "bytes": {"description": "pages * 4096; must equal files[\"engram_ple.bin\"].", "type": "integer", "minimum": 0}
+      }
+    }
+  }
+}
