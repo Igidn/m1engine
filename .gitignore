@@ -1,0 +1,51 @@
+# Build output
+/build/
+/build-*/
+/cmake-build-*/
+/out/
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+*.o
+*.obj
+*.a
+*.dylib
+*.so
+*.dSYM/
+*.gcda
+*.gcno
+
+# Xcode
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+
+# Model weights and runtime artifacts (keep these outside the repo)
+*.gguf
+*.q4m
+*.q4m.*
+*.safetensors
+/models/
+/weights/
+/kv_nvme.swap
+
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local logs and caches
+*.log
+.cache/
+.env
+
+# Local design notes during implementation
+/.docs/
