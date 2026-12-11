@@ -62,10 +62,11 @@ if(M1ENGINE_METAL_SOURCES)
             get_filename_component(_name_we ${_src} NAME_WE)
             set(_air ${_air_dir}/${_name_we}.air)
             set(_depends ${_src})
-            # gemv.metal includes dequant.metal's device functions;
-            # without this edge an incremental edit to dequant.metal
-            # would relink a stale gemv.air into the metallib.
-            if(_name_we STREQUAL "gemv")
+            # gemv.metal and moe.metal include dequant.metal's device
+            # functions; without this edge an incremental edit to
+            # dequant.metal would relink stale .air files into the
+            # metallib.
+            if(_name_we STREQUAL "gemv" OR _name_we STREQUAL "moe")
                 list(APPEND _depends ${CMAKE_CURRENT_SOURCE_DIR}/kernels/dequant.metal)
             endif()
             add_custom_command(
