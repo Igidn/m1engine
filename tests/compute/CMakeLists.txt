@@ -37,3 +37,22 @@ if(TARGET test_lmhead)
         )
     endif()
 endif()
+
+# DeltaNet state/step test. Same ObjC++ and metallib-copy needs as
+# test_gemv above.
+m1engine_add_test(test_deltanet
+    SOURCES test_deltanet.mm
+    LINK_LIBRARIES m1engine_compute m1engine_metal
+)
+if(TARGET test_deltanet)
+    target_compile_options(test_deltanet PRIVATE -fobjc-arc)
+    if(M1ENGINE_METALLIB_FILE)
+        add_custom_command(TARGET test_deltanet POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${M1ENGINE_METALLIB_FILE}
+                $<TARGET_FILE_DIR:test_deltanet>/m1engine.metallib
+            COMMENT "metal: copy metallib next to test_deltanet"
+            VERBATIM
+        )
+    endif()
+endif()
