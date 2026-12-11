@@ -37,6 +37,7 @@ void check(bool condition, const char* expression, int line) {
 using namespace m1engine;
 
 struct Golden {
+    std::uint32_t blocks = 0;
     std::vector<std::uint8_t> input;
     std::vector<float> expected;
 };
@@ -72,7 +73,7 @@ bool load_golden(QuantType type, Golden& out) {
     const std::uint32_t bb = read_u32_le(bytes.data() + 4);
     const std::uint32_t bv = read_u32_le(bytes.data() + 8);
     const BlockLayout layout = block_layout(type);
-    if (blocks != 2 || bb != layout.bytes || bv != layout.values) {
+    if (blocks == 0 || bb != layout.bytes || bv != layout.values) {
         std::printf("golden header mismatch for %s\n", quant_name(type));
         return false;
     }
@@ -82,6 +83,7 @@ bool load_golden(QuantType type, Golden& out) {
         std::printf("golden size mismatch for %s\n", quant_name(type));
         return false;
     }
+    out.blocks = blocks;
     out.input.assign(bytes.begin() + 12, bytes.begin() + 12 + in_bytes);
     out.expected.resize(static_cast<std::size_t>(blocks) * bv);
     std::memcpy(out.expected.data(), bytes.data() + 12 + in_bytes, out_bytes);
@@ -173,6 +175,34 @@ void test_errors() {
               .code == StatusCode::InvalidArgument);
     CHECK(dequantize_row_cpu(QuantType::Q8_0, in2.data(), 68, out2.data(), 64)
               .is_ok());
+
+    // On error nothing is written to dst.
+    constexpr float kSentinel = 12345.0f;
+    std::vector<float> guard(32, kSentinel);
+    const auto untouched = [&guard]() {
+        for (float v : guard) {
+            if (v != kSentinel) {
+                return false;
+            }
+        }
+        return true;
+    };
+    CHECK(dequantize_row_cpu(QuantType::Unknown, in.data(), in.size(),
+                             guard.data(), guard.size())
+              .code == StatusCode::Unsupported);
+    CHECK(untouched());
+    CHECK(dequantize_row_cpu(QuantType::Q8_0, in.data(), in.size() + 1,
+                             guard.data(), guard.size())
+              .code == StatusCode::InvalidArgument);
+    CHECK(untouched());
+    CHECK(dequantize_row_cpu(QuantType::Q8_0, in.data(), in.size(),
+                             guard.data(), 33)
+              .code == StatusCode::InvalidArgument);
+    CHECK(untouched());
+    CHECK(dequantize_row_cpu(QuantType::Q8_0, nullptr, in.size(),
+                             guard.data(), guard.size())
+              .code == StatusCode::InvalidArgument);
+    CHECK(untouched());
 }
 
 void test_hand_checks() {
@@ -194,6 +224,32 @@ void test_hand_checks() {
         CHECK(out[3] == -64.0f);
         CHECK(out[4] == 0.0f);
         CHECK(out[5] == 0.5f);
+    }
+
+    // Q8_0 fp16 subnormal scales: value is frac * 2^-24 exactly.
+    // (Regression coverage: subnormals were once decoded at half
+    // scale because the normalized exponent was off by one.)
+    {
+        const struct {
+            std::uint16_t bits;
+            float expected;  // for quant q = 1
+        } cases[] = {
+            {0x0001, std::ldexp(1.0f, -24)},     // subnormal-min
+            {0x03ff, std::ldexp(1023.0f, -24)},  // subnormal-max
+            {0x0400, std::ldexp(1.0f, -14)},     // smallest normal
+            {0x8001, -std::ldexp(1.0f, -24)},    // negative subnormal-min
+        };
+        for (const auto& c : cases) {
+            std::vector<std::uint8_t> blk(34, 0);
+            put_u16_le(blk.data(), c.bits);
+            blk[2] = 1;  // first quant = 1
+            std::vector<float> out(32, 0.0f);
+            CHECK(dequantize_row_cpu(QuantType::Q8_0, blk.data(), blk.size(),
+                                     out.data(), out.size())
+                      .is_ok());
+            CHECK(out[0] == c.expected);
+            CHECK(out[1] == 0.0f);
+        }
     }
 
     // BF16: bit patterns shifted into the high half of a float.
@@ -255,6 +311,22 @@ void test_hand_checks() {
         CHECK(out[1] == -1.5f);
         CHECK(out[32] == 0.0f);   // second sub-block has scale/min 0
         CHECK(out[128] == 0.0f);  // later sub-blocks too
+    }
+
+    // Q4_K with a subnormal dmin: d=0, dmin=2^-24 (0x0001), sub-block
+    // 0 min 63, quants all zero, so y[0] = -(63 * 2^-24) exactly.
+    {
+        std::vector<std::uint8_t> blk(144, 0);
+        put_u16_le(blk.data(), 0x0000);      // d = 0
+        put_u16_le(blk.data() + 2, 0x0001);  // dmin = 2^-24
+        blk[8] = 63;                         // scales[4]: m0 = 63
+        std::vector<float> out(256, 0.0f);
+        CHECK(dequantize_row_cpu(QuantType::Q4_K, blk.data(), blk.size(),
+                                 out.data(), out.size())
+                  .is_ok());
+        CHECK(out[0] == -std::ldexp(63.0f, -24));
+        CHECK(out[1] == -std::ldexp(63.0f, -24));
+        CHECK(out[32] == 0.0f);  // sub-block 1 min is 0
     }
 
     // Q5_K: d=1.0, dmin=0.5; sub-block 0 scale 1, min 2.
@@ -321,6 +393,22 @@ void test_hand_checks() {
         CHECK(all_one);
     }
 
+    // IQ2_S all-zero block with d=1: db = 0.125, grid index 0 (every
+    // grid byte 8), sign +, so every output is exactly 1.0.
+    {
+        std::vector<std::uint8_t> blk(82, 0);
+        put_u16_le(blk.data(), 0x3c00);
+        std::vector<float> out(256, 0.0f);
+        CHECK(dequantize_row_cpu(QuantType::IQ2_S, blk.data(), blk.size(),
+                                 out.data(), out.size())
+                  .is_ok());
+        bool all_one = true;
+        for (float v : out) {
+            all_one = all_one && (v == 1.0f);
+        }
+        CHECK(all_one);
+    }
+
     // IQ3_S all-zero block with d=1: db = 1, grid byte 1, sign +, so
     // every output is exactly 1.0.
     {
@@ -359,7 +447,7 @@ struct DequantParams {
     std::uint32_t block_index;
 };
 
-// Runs the Metal block kernel over both golden blocks of one type and
+// Runs the Metal block kernel over every golden block of one type and
 // compares against the golden outputs with a 1e-5 relative tolerance
 // (Metal may contract multiply-subtract into FMA, unlike the CPU path).
 bool test_metal_type(MetalContext& context, QuantType type,
@@ -382,7 +470,7 @@ bool test_metal_type(MetalContext& context, QuantType type,
         if (src == nil || dst_buf == nil) {
             return false;
         }
-        for (std::uint32_t block = 0; block < 2; ++block) {
+        for (std::uint32_t block = 0; block < golden.blocks; ++block) {
             auto batch = context.begin();
             if (!batch) {
                 return false;

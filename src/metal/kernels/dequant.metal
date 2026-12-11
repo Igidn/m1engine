@@ -602,13 +602,16 @@ inline float m1e_fp16_to_fp32(ushort h) {
         if (frac == 0) {
             bits = sign;
         } else {
+            // Value is frac * 2^-24; after e left shifts the leading
+            // 1 sits at bit 10, so the exponent is -(14 + e) unbiased,
+            // i.e. biased field 127 - 14 - e (mirrors the CPU path).
             uint e = 0;
             while ((frac & 0x400) == 0) {
                 frac <<= 1;
                 ++e;
             }
             frac &= 0x3ff;
-            bits = sign | ((127u - 15u - e) << 23) | (frac << 13);
+            bits = sign | ((127u - 14u - e) << 23) | (frac << 13);
         }
     } else {
         bits = sign | ((exp + 112u) << 23) | (frac << 13);

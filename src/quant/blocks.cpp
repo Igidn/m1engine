@@ -43,14 +43,17 @@ namespace {
         if (frac == 0) {
             bits = sign;
         } else {
-            // Subnormal: normalize frac (10-bit) into 1.f form.
+            // Subnormal: value is frac * 2^-24. Shifting frac left e
+            // times puts its leading 1 at bit 10, i.e. the normalized
+            // mantissa is (frac << e) / 1024 with exponent -(14 + e),
+            // so the biased float exponent field is 127 - 14 - e.
             std::uint32_t e = 0;
             while ((frac & 0x400u) == 0) {
                 frac <<= 1;
                 ++e;
             }
             frac &= 0x3ffu;
-            bits = sign | ((127u - 15u - e) << 23) | (frac << 13);
+            bits = sign | ((127u - 14u - e) << 23) | (frac << 13);
         }
     } else {
         bits = sign | ((exp + 112u) << 23) | (frac << 13);

@@ -6,14 +6,20 @@ script extracts the scalar (generic, non-SIMD) reference
 dequantize_row_* functions, the get_scale_min_k4 helper, and the
 grid/codebook tables from a local checkout of the public llama.cpp
 reference project (MIT licensed), stitches them into a small standalone
-C program with minimal stub block structs, fills two blocks per type
-with seeded pseudo-random bytes (splitmix64, seed fixed below; scale
-fields are then pinned to finite fp16 values so outputs stay finite,
-and BF16 exponents of all-ones are cleared), runs the reference
-dequantizers, and writes one binary file per type.
+C program with minimal stub block structs, fills seven blocks per
+type with seeded pseudo-random bytes (splitmix64, seed fixed below;
+scale fields are then pinned, one pattern per block, to subnormal-min,
+subnormal-max, smallest-normal, zero, negative, max-normal and -0
+fp16 bit patterns -- cycling every pattern at every scale offset,
+with Q4_K/Q5_K dmin offset by one step -- and BF16 exponents of
+all-ones are cleared), runs the reference dequantizers, and writes
+one binary file per type. fp16 scale decoding inside the reference
+functions uses ggml_compute_fp16_to_fp32 extracted verbatim from the
+reference ggml-impl.h, so subnormal scales are covered by ground
+truth that shares no conversion code with the engine.
 
 Output file format (<TYPE>.bin), all little-endian:
-    uint32 num_blocks (2), uint32 block_bytes, uint32 block_values,
+    uint32 num_blocks (7), uint32 block_bytes, uint32 block_values,
     then num_blocks * block_bytes of input block bytes,
     then num_blocks * block_values float32 expected outputs.
 
@@ -69,6 +75,20 @@ def extract_table(header_text, name):
     return m.group(1).strip()
 
 
+def extract_by_prefix(c_text, prefix):
+    start = c_text.index(prefix)
+    brace = c_text.index("{", start)
+    depth = 0
+    for i in range(brace, len(c_text)):
+        if c_text[i] == "{":
+            depth += 1
+        elif c_text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return c_text[start : i + 1]
+    raise SystemExit(f"function at {prefix!r} has unbalanced braces")
+
+
 def extract_function(c_text, name):
     start = c_text.index(f"void {name}(")
     brace = c_text.index("{", start)
@@ -110,34 +130,12 @@ PRELUDE = r"""
 #define QK8_0 32
 
 typedef uint16_t ggml_half;
+typedef uint16_t ggml_fp16_t;
 
-/* Exact binary16 -> binary32 (the reference macro semantics on its
- * scalar path). Only normal scale values are generated, but subnormals,
- * inf and nan are handled definitionally. */
-static float fp16_to_fp32(uint16_t h) {
-    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    uint32_t exp = (h >> 10) & 0x1fu;
-    uint32_t frac = h & 0x3ffu;
-    uint32_t bits = 0;
-    if (exp == 0x1fu) {
-        bits = sign | (0xffu << 23) | (frac << 13);
-    } else if (exp == 0) {
-        if (frac == 0) {
-            bits = sign;
-        } else {
-            uint32_t e = 0;
-            while ((frac & 0x400u) == 0) { frac <<= 1; ++e; }
-            frac &= 0x3ffu;
-            bits = sign | ((127u - 15u - e) << 23) | (frac << 13);
-        }
-    } else {
-        bits = sign | ((exp + 112u) << 23) | (frac << 13);
-    }
-    float out = 0.0f;
-    memcpy(&out, &bits, sizeof(out));
-    return out;
-}
-#define GGML_FP16_TO_FP32(x) fp16_to_fp32(x)
+/* binary16 -> binary32 uses ggml_compute_fp16_to_fp32 and its
+ * fp32_from_bits/fp32_to_bits helpers, extracted verbatim from the
+ * reference ggml-impl.h at generation time (see main()). */
+#define GGML_FP16_TO_FP32(x) ggml_compute_fp16_to_fp32(x)
 
 static void bf16_to_fp32_row(const uint16_t * x, float * y, int64_t n) {
     for (int64_t i = 0; i < n; i++) {
@@ -195,23 +193,32 @@ int main(int argc, char ** argv) {
 __TYPE_ROWS__
     };
     for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); ++t) {
-        const int nb = 2;
+        const int nb = 7; /* one block per scale pattern (see below) */
         const int bb = types[t].bytes;
         const int bv = types[t].values;
         uint8_t * in = malloc((size_t) nb * bb);
         float * out = malloc((size_t) nb * bv * sizeof(float));
         rng_state = SEED_VALUE + 0x100000001B3ULL * (uint64_t) (t + 1);
         for (int i = 0; i < nb * bb; ++i) in[i] = (uint8_t) (rng_next() & 0xff);
-        /* Pin scale fields to finite fp16 values (1.0, 0.5, 0.25). */
+        /* Pin scale fields to a cycle of fp16 bit patterns covering
+         * subnormal-min (0x0001), subnormal-max (0x03ff), smallest
+         * normal (0x0400), zero, negative (-1.0), max normal (0x7bff)
+         * and -0. nb equals the pattern count, so every pattern
+         * appears at every scale offset; dmin is offset by one step
+         * so the patterns also cycle there. */
+        static const uint16_t scale_patterns[] = {
+            0x0001, 0x03ff, 0x0400, 0x0000, 0xbc00, 0x7bff, 0x8000,
+        };
+        const int npat = (int) (sizeof(scale_patterns) / sizeof(scale_patterns[0]));
         for (int b = 0; b < nb; ++b) {
             uint8_t * blk = in + (size_t) b * bb;
-            uint16_t d = b == 0 ? 0x3c00 : 0x3800;
+            uint16_t d = scale_patterns[b % npat];
             switch (types[t].kind) {
                 case 0: case 1: case 2: case 3: case 4: case 5: case 9:
                     put_u16(blk, d); break;
                 case 6: case 7: /* Q4_K, Q5_K: d and dmin */
                     put_u16(blk, d);
-                    put_u16(blk + 2, b == 0 ? 0x3400 : 0x3800);
+                    put_u16(blk + 2, scale_patterns[(b + 1) % npat]);
                     break;
                 case 8: /* Q6_K: d at offset 208 */
                     put_u16(blk + 208, d); break;
@@ -260,8 +267,17 @@ def main():
     ref_root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/tmp/llama.cpp")
     header = (ref_root / "ggml/src/ggml-common.h").read_text()
     quants = (ref_root / "ggml/src/ggml-quants.c").read_text()
+    impl = (ref_root / "ggml/src/ggml-impl.h").read_text()
 
     parts = [PRELUDE]
+    # The reference fp16->fp32 algorithm, extracted verbatim (incl.
+    # subnormal handling) instead of a hand-written conversion.
+    for prefix in (
+        "static inline float fp32_from_bits(",
+        "static inline uint32_t fp32_to_bits(",
+        "static inline float ggml_compute_fp16_to_fp32(",
+    ):
+        parts.append(extract_by_prefix(impl, prefix))
     for ctype, name, size in TABLES:
         body = extract_table(header, name)
         parts.append(f"static const {ctype} {name}[{size}] = {{\n{body}\n}};")
