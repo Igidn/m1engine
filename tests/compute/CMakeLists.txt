@@ -19,3 +19,21 @@ if(TARGET test_gemv)
         )
     endif()
 endif()
+
+# HC collapse / LM head test, same registration pattern as test_gemv.
+m1engine_add_test(test_lmhead
+    SOURCES test_lmhead.mm
+    LINK_LIBRARIES m1engine_compute m1engine_quant m1engine_mem m1engine_metal
+)
+if(TARGET test_lmhead)
+    target_compile_options(test_lmhead PRIVATE -fobjc-arc)
+    if(M1ENGINE_METALLIB_FILE)
+        add_custom_command(TARGET test_lmhead POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${M1ENGINE_METALLIB_FILE}
+                $<TARGET_FILE_DIR:test_lmhead>/m1engine.metallib
+            COMMENT "metal: copy metallib next to test_lmhead"
+            VERBATIM
+        )
+    endif()
+endif()
