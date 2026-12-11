@@ -860,6 +860,120 @@ void test_concurrent(MetalContext& context, const std::filesystem::path& bundle)
                 static_cast<unsigned long long>(successes.load()));
 }
 
+void test_tag_range_exhaustion_and_churn(MetalContext& context,
+                                         const std::filesystem::path& bundle) {
+    // Four simultaneously live caches consume the entire process-wide
+    // tag-range space (four 2^60 blocks above 2^62); a fifth create
+    // must fail cleanly with Unsupported -- never wrap the counter or
+    // hand out base 0 / a reused live range.
+    PagerConfig pager_config{};
+    pager_config.depth = 8;
+    pager_config.max_inflight_bytes = 4ull << 20;
+    auto pager_created = Pager::create(pager_config);
+    CHECK(pager_created.has_value());
+    if (!pager_created) {
+        return;
+    }
+    auto pager = std::move(*pager_created);
+    auto manifest_loaded = Manifest::load(bundle);
+    CHECK(manifest_loaded.has_value());
+    if (!manifest_loaded) {
+        return;
+    }
+    Manifest manifest = std::move(*manifest_loaded);
+
+    struct LiveCache {
+        std::unique_ptr<Arena> arena;
+        std::unique_ptr<ExpertCache> cache;
+    };
+    std::vector<LiveCache> live;
+    const auto make_live = [&](LiveCache& out) {
+        ArenaConfig arena_config{};
+        arena_config.total_bytes = 4ull << 20;
+        auto arena_created = Arena::create(context, arena_config);
+        CHECK(arena_created.has_value());
+        if (!arena_created) {
+            return false;
+        }
+        out.arena = std::move(*arena_created);
+        ExpertCacheConfig config{};
+        config.capacity_bytes = 16ull << 10;
+        auto cache_created =
+            ExpertCache::create(manifest, *out.arena, *pager, config);
+        CHECK(cache_created.has_value());
+        if (!cache_created) {
+            return false;
+        }
+        out.cache = std::move(*cache_created);
+        return true;
+    };
+
+    for (int i = 0; i < 4; ++i) {
+        live.push_back(LiveCache{});
+        CHECK(make_live(live.back()));
+    }
+
+    // Fifth simultaneously live cache: clean Unsupported, and nothing
+    // registered (the four live caches below still work).
+    {
+        LiveCache fifth;
+        ArenaConfig arena_config{};
+        arena_config.total_bytes = 4ull << 20;
+        auto arena_created = Arena::create(context, arena_config);
+        CHECK(arena_created.has_value());
+        if (arena_created) {
+            fifth.arena = std::move(*arena_created);
+            ExpertCacheConfig config{};
+            config.capacity_bytes = 16ull << 10;
+            auto fifth_created =
+                ExpertCache::create(manifest, *fifth.arena, *pager, config);
+            CHECK(!fifth_created);
+            CHECK(fifth_created.status().code == StatusCode::Unsupported);
+        }
+    }
+
+    for (std::size_t i = 0; i < live.size(); ++i) {
+        const ExpertKey key{static_cast<layer_id>(i), static_cast<expert_id>(i)};
+        auto lease = live[i].cache->acquire(key, 5000);
+        CHECK(lease.has_value());
+        if (lease) {
+            CHECK(slot_matches(lease->slot));
+        }
+    }
+
+    // Destroying one live cache recycles its range: a new create
+    // succeeds and acquires correctly.
+    live.pop_back();
+    live.push_back(LiveCache{});
+    CHECK(make_live(live.back()));
+    {
+        auto lease = live.back().cache->acquire(ExpertKey{1, 1}, 5000);
+        CHECK(lease.has_value());
+        if (lease) {
+            CHECK(slot_matches(lease->slot));
+        }
+    }
+
+    // Sequential churn on the same pager: recycling keeps working
+    // indefinitely (each iteration destroys its cache before the next).
+    live.clear();
+    for (int i = 0; i < 10; ++i) {
+        LiveCache temp;
+        CHECK(make_live(temp));
+        if (!temp.cache) {
+            continue;
+        }
+        const ExpertKey key{static_cast<layer_id>(i % 4),
+                            static_cast<expert_id>(i % 8)};
+        auto lease = temp.cache->acquire(key, 5000);
+        CHECK(lease.has_value());
+        if (lease) {
+            CHECK(slot_matches(lease->slot));
+        }
+    }
+    std::printf("PASS: tag-range exhaustion is Unsupported; recycling survives churn\n");
+}
+
 }  // namespace
 
 int main() {
@@ -891,6 +1005,7 @@ int main() {
     test_prefetch_feeder_and_destructor(*context, bundle);
     test_read_failure(*context, truncated_bundle);
     test_concurrent(*context, bundle);
+    test_tag_range_exhaustion_and_churn(*context, bundle);
 
     std::filesystem::remove_all(root, ec);
     if (failures == 0) {

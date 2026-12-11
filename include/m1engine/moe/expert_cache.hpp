@@ -215,8 +215,9 @@ public:
     // is OutOfMemory; a missing experts file propagates the pager's
     // open status (NotFound/IoError); a failed handler registration
     // (pager returns id 0) is OutOfMemory; exhaustion of the tag-range
-    // space (more live caches than 2^60 blocks above 2^62: four) is
-    // Unsupported. Any failure after registration cleans up fully: no
+    // space (more than four simultaneously live caches process-wide --
+    // fresh blocks are capped at four above 2^62; destroyed ranges
+    // recycle) is Unsupported. Any failure after registration cleans up fully: no
     // handler, thread, or tag range is leaked.
     [[nodiscard]] static Result<std::unique_ptr<ExpertCache>> create(
         const Manifest& manifest, Arena& arena, Pager& pager, ExpertCacheConfig config);

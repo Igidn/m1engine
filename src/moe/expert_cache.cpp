@@ -24,6 +24,14 @@ constexpr std::uint64_t kAlign = 4096;
 // before touching any state.
 constexpr std::uint64_t kTagFirstBase = 1ull << 62;
 constexpr std::uint64_t kTagRangeSize = 1ull << 60;
+// Fresh allocation is capped at four blocks: bases 2^62 + i*2^60 for
+// i in 0..3, i.e. the half-open span [2^62, 2^63). The counter tops out
+// at 2^63 and can never wrap; destroyed ranges recycle through the
+// pool below, so the cap limits simultaneously live caches, not total
+// creates over the process lifetime.
+constexpr std::uint64_t kMaxTagBlocks = 4;
+constexpr std::uint64_t kTagFreshEnd =
+    kTagFirstBase + kMaxTagBlocks * kTagRangeSize;  // exactly 2^63
 
 std::atomic<std::uint64_t> g_next_tag_base{kTagFirstBase};
 
@@ -51,7 +59,22 @@ TagRangePool& tag_range_pool() {
     while (true) {
         std::uint64_t current =
             g_next_tag_base.load(std::memory_order_relaxed);
-        if (current > UINT64_MAX - kTagRangeSize + 1) {
+        // Hand arithmetic for the fresh counter (pool is checked first
+        // above, so this only runs when no recycled range exists):
+        //   i=0: current 2^62            -> handed out, counter -> 2^62+2^60
+        //   i=1: current 2^62+2^60       -> handed out, counter -> 2^62+2*2^60
+        //   i=2: current 2^62+2*2^60     -> handed out, counter -> 2^62+3*2^60
+        //   i=3: current 2^62+3*2^60     -> handed out, counter -> 2^63
+        //   i=4: current 2^63 >= kTagFreshEnd -> rejected (exhausted)
+        //   i=5: current still 2^63      -> rejected
+        // `current < kTagFirstBase` additionally rejects 0 and any
+        // wrapped/small value outright; the UINT64_MAX bound is kept
+        // as a second, independent guard (the last admissible base
+        // under it alone would be UINT64_MAX - 2^60 + 1, unreachable
+        // under the four-block cap). The counter is only ever CASed to
+        // at most 2^63, so it can never wrap into a valid-looking value.
+        if (current < kTagFirstBase || current >= kTagFreshEnd ||
+            current > UINT64_MAX - kTagRangeSize + 1) {
             return std::nullopt;
         }
         if (g_next_tag_base.compare_exchange_weak(
@@ -63,7 +86,9 @@ TagRangePool& tag_range_pool() {
 }
 
 // Returns a base whose cache has drained and unregistered (no live
-// tags remain), making it available for reuse.
+// tags remain), making it available for reuse. Base 0 is never
+// allocated (see allocate_tag_base), so the guard below is purely
+// defensive: 0 must never enter the pool.
 void recycle_tag_base(std::uint64_t base) {
     if (base == 0) {
         return;
