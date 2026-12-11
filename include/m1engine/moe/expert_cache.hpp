@@ -123,7 +123,8 @@ struct ExpertCacheConfig {
 // lookup/initiation, so a joined or initiated load that later times out
 // or fails still counts. `bytes_read` sums the byte counts of this
 // cache's own completed pager reads (including partial bytes of failed
-// reads), so with an otherwise idle pager it equals PagerStats::bytes_out.
+// reads). PagerStats::bytes_out aggregates every user of the shared
+// pager, so the two agree only when this cache is its sole submitter.
 // Per-layer counters use the same hit/miss classification; layers at or
 // beyond kNumTrunkLayers have no counter slot. `pinned_entries` counts
 // resident entries whose pin count is positive. `outstanding_leases` is
@@ -148,23 +149,57 @@ struct ExpertCacheStats {
 //
 // Storage: create() carves exactly `config.capacity_bytes` (rounded down
 // to 4 KiB) from the arena's ExpertLru region, once, and manages that
-// span internally with an address-ordered, coalescing free list; the
-// bump Arena is never asked for per-expert allocations. Entry metadata
-// (per-expert info copied from the manifest, LRU links, refcounts, pin
-// counts, free list) lives in heap tables preallocated at create and
-// sized by the manifest's expert count, so the acquire/prefetch hot path
-// performs no table allocation. `config.metadata_bytes` is a budget hint
-// only (see ExpertCacheConfig).
+// span with an internal address-ordered, coalescing free list; the bump
+// Arena is never asked for per-expert allocations. Allocation after
+// create is bounded and honest about the exceptions: entry/info/index
+// tables, the free list (headroom for one block per expert), the
+// intrusive LRU links, the fixed pending-read slots (at most 16 reads
+// outstanding, see below) and the prefetch scratch buffers (pre-reserved
+// for 256-key batches) are all allocated at create and reused. The only
+// post-create growth possible is that prefetch scratch growing for a
+// single batch larger than the reservation; it is failure-guarded --
+// a bad allocation during prefetch registration rolls the whole batch
+// back (no partially registered loads) and reports OutOfMemory.
+// `config.metadata_bytes` remains a budget hint only.
 //
-// Reads: experts are read from `manifest.paths().experts` through the
-// Pager into 4 KiB-aligned sub-spans of the carved region. The pager
-// must be dedicated to this cache while the cache is alive: a collector
-// thread owned by the cache is the pager's only result consumer and
-// dispatches every completion to its entry. The Manifest is consulted
-// only at create (its expert table is copied), so it may be destroyed
-// afterwards; the Arena and Pager must outlive the cache, and the cache
-// must outlive all leases. The cache destructor waits for outstanding
-// reads to be dispatched, then stops the collector.
+// Reads and the shared Pager: the pager is shared with other subsystems
+// (e.g. KV swap), so this cache never calls wait(). At create it
+// registers a result handler with the pager (handlers are tried in
+// registration order on the pager's dispatcher thread; first claimer
+// wins). The handler is a fast path: it first checks the tag against
+// this cache's allocated range and declines foreign tags immediately,
+// touching no state; only its own tags are ever claimed. Tag ranges are
+// a system-wide convention (documented, not enforced by either side):
+// expert caches allocate disjoint blocks of 2^60 tags starting at 2^62
+// from a process-wide allocator (a range is recycled only after its
+// cache has drained and unregistered, so live ranges never overlap);
+// KV swap_in tags live at 2^61 + counter, whose unbounded counter could
+// theoretically reach 2^62 after 2^60 swap-ins -- unreachable in
+// practice. Multiple ExpertCaches may share one pager (disjoint
+// ranges); each carves its own ExpertLru span from its arena at
+// create. The handler captures cache state weakly (shared ownership):
+// unregistration does not wait for dispatcher invocations in flight,
+// so a late call with an expired guard discards own-range results
+// (true: a dying cache's result must not fall into wait(), where a
+// foreign waiter could trip on the tag) and declines foreign ones
+// (false) -- never a use-after-free. Feeding is done by a cache-owned
+// feeder thread, never on the shared dispatcher thread: the handler
+// completes the entry, signals the feeder and returns immediately, so
+// no submit (which may wave-block) ever stalls other handlers' routing.
+// The feeder submits queued loads under a self-throttle of at most 16
+// own reads outstanding (and 32 MiB, always allowing one read when
+// idle) whatever the pager config; with a pager depth below 16 its
+// submit may still wave-block briefly on its own thread, which cannot
+// deadlock because pager workers progress independently of the cache
+// mutex (submit is always called with no cache lock held) and the
+// handler never waits on the feeder. prefetch()/acquire() register and
+// signal the feeder and return without blocking on pager capacity.
+// The Manifest is consulted only at create (its expert table is
+// copied); the Arena and Pager must outlive the cache and the cache
+// must outlive all leases. The cache destructor keeps the handler
+// registered while it waits (indefinitely, like a pager drain) for
+// queued and outstanding reads to dispatch, then stops and joins the
+// feeder, and only then unregisters the handler.
 //
 // Thread safety: acquire, release (via leases), prefetch, pin, unpin,
 // is_resident and stats may be called concurrently from any threads.
@@ -172,12 +207,17 @@ struct ExpertCacheStats {
 class ExpertCache {
 public:
     // Validates `config` and the manifest expert table, opens the
-    // experts file through `pager`, carves the ExpertLru span and starts
-    // the completion collector. Errors: zero/too-small capacity is
+    // experts file through `pager`, carves the ExpertLru span, allocates
+    // a tag range, registers the result handler on `pager` and starts
+    // the feeder thread (see above). Errors: zero/too-small capacity is
     // InvalidArgument; an empty or malformed manifest expert table is
-    // InvalidArgument; a capacity beyond the arena's ExpertLru region is
-    // OutOfMemory; a missing experts file propagates the pager's open
-    // status (NotFound/IoError).
+    // InvalidArgument; a capacity beyond the arena's ExpertLru region
+    // is OutOfMemory; a missing experts file propagates the pager's
+    // open status (NotFound/IoError); a failed handler registration
+    // (pager returns id 0) is OutOfMemory; exhaustion of the tag-range
+    // space (more live caches than 2^60 blocks above 2^62: four) is
+    // Unsupported. Any failure after registration cleans up fully: no
+    // handler, thread, or tag range is leaked.
     [[nodiscard]] static Result<std::unique_ptr<ExpertCache>> create(
         const Manifest& manifest, Arena& arena, Pager& pager, ExpertCacheConfig config);
 
@@ -203,10 +243,14 @@ public:
 
     // Best-effort asynchronous warm-up: dedupes keys within the batch and
     // against resident/in-flight entries, evicts LRU entries to make
-    // room, and submits one pager read per remaining key, returning
-    // immediately. Keys that are invalid, oversized, or for which no
-    // space can be made are skipped rather than failing the batch; the
-    // only error status is a pager submit failure (submitting nothing).
+    // room, registers one load per remaining key and submits reads up
+    // to the cache's outstanding-read throttle (see above), returning
+    // immediately; excess loads stay queued inside the cache and the
+    // feeder thread submits them as completions free capacity. Keys that are invalid,
+    // oversized, or for which no space can be made are skipped rather
+    // than failing the batch; the only error status is OutOfMemory
+    // when registering the batch itself cannot be allocated (the batch
+    // is then rolled back whole).
     Status prefetch(std::span<const ExpertKey> keys);
 
     // Increments `key`'s pin count; pinned entries are never evicted,
@@ -228,10 +272,13 @@ public:
 private:
     friend class ExpertLease;
     struct Impl;
-    explicit ExpertCache(std::unique_ptr<Impl> impl);
+    explicit ExpertCache(std::shared_ptr<Impl> impl);
     void release_ref(ExpertKey key) noexcept;
 
-    std::unique_ptr<Impl> impl_;
+    // Shared ownership: the pager's result handler holds a weak
+    // reference to the same state, so an in-flight completion racing
+    // destruction completes safely instead of touching freed memory.
+    std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace m1engine

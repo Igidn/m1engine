@@ -4,9 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <iterator>
-#include <list>
-#include <map>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -18,15 +16,144 @@ namespace m1engine {
 namespace {
 
 constexpr std::uint64_t kAlign = 4096;
+// One cache's pager tags live in [tag_base, tag_base + kTagRangeSize).
+// Tag bases are allocated process-wide from 2^62 upward in 2^60 blocks
+// (recycled on cache destruction, when no live tags remain in the
+// range). Other pager users must not mint tags in an allocated expert
+// range; the result handler declines everything outside its own range
+// before touching any state.
+constexpr std::uint64_t kTagFirstBase = 1ull << 62;
+constexpr std::uint64_t kTagRangeSize = 1ull << 60;
+
+std::atomic<std::uint64_t> g_next_tag_base{kTagFirstBase};
+
+struct TagRangePool {
+    std::mutex mutex;
+    std::uint64_t recycled[16]{};
+    std::size_t count = 0;
+};
+
+TagRangePool& tag_range_pool() {
+    static TagRangePool pool;
+    return pool;
+}
+
+// Returns a disjoint live tag base, or nullopt when the space above
+// 2^62 is exhausted (more than four simultaneously live caches).
+[[nodiscard]] std::optional<std::uint64_t> allocate_tag_base() {
+    TagRangePool& pool = tag_range_pool();
+    {
+        std::lock_guard lock(pool.mutex);
+        if (pool.count > 0) {
+            return pool.recycled[--pool.count];
+        }
+    }
+    while (true) {
+        std::uint64_t current =
+            g_next_tag_base.load(std::memory_order_relaxed);
+        if (current > UINT64_MAX - kTagRangeSize + 1) {
+            return std::nullopt;
+        }
+        if (g_next_tag_base.compare_exchange_weak(
+                current, current + kTagRangeSize,
+                std::memory_order_relaxed)) {
+            return current;
+        }
+    }
+}
+
+// Returns a base whose cache has drained and unregistered (no live
+// tags remain), making it available for reuse.
+void recycle_tag_base(std::uint64_t base) {
+    if (base == 0) {
+        return;
+    }
+    TagRangePool& pool = tag_range_pool();
+    std::lock_guard lock(pool.mutex);
+    if (pool.count < 16) {
+        pool.recycled[pool.count++] = base;
+    }
+}
+// Conservative self-throttle: never more than this many of the cache's
+// own reads outstanding, whatever the pager config (the default pager
+// depth is 16). See the header for the depth caveat.
+constexpr std::uint64_t kMaxOutstandingOps = 16;
+constexpr std::uint64_t kMaxOutstandingBytes = 32ull << 20;
+// Fixed pending-read slots: comfortably above the outstanding cap.
+constexpr std::size_t kPendingSlots = 32;
+// Prefetch scratch pre-reservation (keys); larger batches may grow it.
+constexpr std::size_t kPrefetchScratchReserve = 256;
 
 [[nodiscard]] std::uint64_t combine_key(ExpertKey key) noexcept {
     return (static_cast<std::uint64_t>(key.layer) << 32) |
            static_cast<std::uint64_t>(key.expert);
 }
 
+struct FreeBlock {
+    std::uint64_t offset = 0;
+    std::uint64_t bytes = 0;
+};
+
+// First-fit with in-place split. `blocks` stays sorted by offset and is
+// pre-reserved by the caller, so this performs no allocation.
+bool free_alloc(std::vector<FreeBlock>& blocks, std::uint64_t bytes,
+                std::uint64_t* offset_out) {
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        if (blocks[i].bytes < bytes) {
+            continue;
+        }
+        *offset_out = blocks[i].offset;
+        if (blocks[i].bytes == bytes) {
+            blocks.erase(blocks.begin() + static_cast<std::ptrdiff_t>(i));
+        } else {
+            blocks[i].offset += bytes;
+            blocks[i].bytes -= bytes;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Sorted insert with coalescing against both neighbours.
+void free_release(std::vector<FreeBlock>& blocks, std::uint64_t offset,
+                  std::uint64_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    std::size_t pos = 0;
+    while (pos < blocks.size() && blocks[pos].offset < offset) {
+        ++pos;
+    }
+    const bool merge_prev =
+        pos > 0 && blocks[pos - 1].offset + blocks[pos - 1].bytes == offset;
+    const bool merge_next =
+        pos < blocks.size() && blocks[pos].offset == offset + bytes;
+    if (merge_prev && merge_next) {
+        blocks[pos - 1].bytes += bytes + blocks[pos].bytes;
+        blocks.erase(blocks.begin() + static_cast<std::ptrdiff_t>(pos));
+    } else if (merge_prev) {
+        blocks[pos - 1].bytes += bytes;
+    } else if (merge_next) {
+        blocks[pos].offset = offset;
+        blocks[pos].bytes += bytes;
+    } else {
+        blocks.insert(blocks.begin() + static_cast<std::ptrdiff_t>(pos),
+                      FreeBlock{offset, bytes});
+    }
+}
+
+bool free_fits(const std::vector<FreeBlock>& blocks, std::uint64_t bytes) {
+    for (const FreeBlock& block : blocks) {
+        if (block.bytes >= bytes) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
-struct ExpertCache::Impl {
+struct ExpertCache::Impl : std::enable_shared_from_this<Impl> {
     struct Info {
         ExpertKey key{};
         std::uint64_t file_offset = 0;
@@ -42,14 +169,24 @@ struct ExpertCache::Impl {
 
     struct Entry {
         bool resident = false;
-        bool loading = false;
+        bool loading = false;     // registered (queued or submitted)
+        bool submitted = false;   // handed to the pager, awaiting completion
+        bool from_prefetch = false;
         std::uint32_t pin_count = 0;
         std::uint32_t refcount = 0;
         std::uint64_t region_offset = 0;
         std::uint32_t region_bytes = 0;
+        std::uint64_t tag = 0;
         Status load_status = Status::ok();
-        bool in_lru = false;
-        std::list<std::size_t>::iterator lru_it;
+        // Intrusive LRU links (entry indices, -1 = none); head is MRU.
+        std::int64_t lru_prev = -1;
+        std::int64_t lru_next = -1;
+    };
+
+    struct PendingSlot {
+        bool used = false;
+        std::uint64_t tag = 0;
+        std::size_t idx = 0;
     };
 
     ExpertCacheConfig config{};
@@ -63,20 +200,37 @@ struct ExpertCache::Impl {
     std::vector<Entry> entries;
     std::unordered_map<std::uint64_t, std::size_t> index;
 
-    // Address-ordered free blocks (offset -> bytes) inside `region`,
-    // coalesced on free. First-fit allocation.
-    std::map<std::uint64_t, std::uint64_t> free_blocks;
-    // Resident expert indices, front = most recently used.
-    std::list<std::size_t> lru;
-    // In-flight pager tags -> entry index.
-    std::unordered_map<std::uint64_t, std::size_t> pending;
-    std::uint64_t next_tag = 1;
+    // Address-ordered free blocks inside `region`, coalesced on free.
+    std::vector<FreeBlock> free_blocks;
+    std::int64_t lru_head = -1;  // most recently used
+    std::int64_t lru_tail = -1;  // least recently used
+    std::vector<PendingSlot> pending_slots;
+    std::uint64_t next_tag_seq = 0;
+    std::uint64_t queued_count = 0;
+    std::uint64_t outstanding_ops = 0;
+    std::uint64_t outstanding_bytes = 0;
+
+    // Reused scratch, guarded by mutex: prefetch batching and the
+    // eviction simulation in ensure_space_locked.
+    std::vector<ExpertKey> prefetch_keys;
+    std::vector<std::size_t> prefetch_registered;
+    std::vector<FreeBlock> sim_free;
+    std::vector<std::size_t> sim_victims;
 
     mutable std::mutex mutex;
     std::condition_variable cv;
-    std::atomic<bool> stopping{false};
-    std::thread collector;
-    bool collector_started = false;
+    // Feeder signalling shares mutex_ (single lock, no ordering to
+    // reason about): the handler signals feeder_cv after dispatch,
+    // the feeder waits on it with mutex_ held in the usual cv pattern.
+    std::condition_variable feeder_cv;
+    std::thread feeder_thread;
+    bool feeder_started = false;
+    bool feeder_stop = false;
+    std::uint64_t tag_base = 0;
+    bool tag_base_returned = false;
+    std::uint64_t handler_id = 0;
+    bool handler_registered = false;
+    bool shutdown_done = false;
 
     std::uint64_t hits = 0;
     std::uint64_t misses = 0;
@@ -93,6 +247,64 @@ struct ExpertCache::Impl {
 
     ~Impl() { shutdown(); }
 
+    // Wakes the feeder thread (it re-checks under mutex_). Safe to
+    // call with or without the lock held; never blocks on the feeder.
+    void signal_feeder() { feeder_cv.notify_one(); }
+
+    // Destructor order: keep the handler registered while queued and
+    // outstanding reads drain (completions still arrive through it and
+    // the feeder keeps submitting queued loads), then stop and join
+    // the feeder, unregister the handler, and recycle the tag range
+    // (no live tags remain in it after the drain). Unregistration does
+    // not wait for an in-flight dispatcher invocation, but after the
+    // drain the only possible late call is one already inside the
+    // handler past its dispatch, and the handler's weak guard makes
+    // any later call a safe discard. Destruction must not race other
+    // calls. Idempotent.
+    void shutdown() {
+        std::uint64_t registered_id = 0;
+        {
+            std::unique_lock lock(mutex);
+            if (shutdown_done) {
+                return;
+            }
+            shutdown_done = true;
+            cv.wait(lock, [this] {
+                return queued_count == 0 && outstanding_ops == 0;
+            });
+            feeder_stop = true;
+            registered_id = handler_registered ? handler_id : 0;
+        }
+        feeder_cv.notify_all();
+        if (feeder_thread.joinable()) {
+            feeder_thread.join();
+        }
+        feeder_started = false;
+        if (registered_id != 0 && pager != nullptr) {
+            pager->unregister_result_handler(registered_id);
+        }
+        {
+            std::lock_guard lock(mutex);
+            handler_registered = false;
+            if (!tag_base_returned && tag_base != 0) {
+                tag_base_returned = true;
+                recycle_tag_base(tag_base);
+            }
+        }
+    }
+
+    bool start_feeder() {
+        try {
+            feeder_thread = std::thread([this] { feeder_loop(); });
+            feeder_started = true;
+            signal_feeder();
+            return true;
+        } catch (...) {
+            feeder_started = false;
+            return false;
+        }
+    }
+
     [[nodiscard]] std::optional<std::size_t> find_locked(ExpertKey key) const {
         const auto it = index.find(combine_key(key));
         if (it == index.end()) {
@@ -101,113 +313,99 @@ struct ExpertCache::Impl {
         return it->second;
     }
 
+    void lru_unlink_locked(std::size_t idx) {
+        Entry& entry = entries[idx];
+        if (entry.lru_prev >= 0) {
+            entries[static_cast<std::size_t>(entry.lru_prev)].lru_next =
+                entry.lru_next;
+        } else {
+            lru_head = entry.lru_next;
+        }
+        if (entry.lru_next >= 0) {
+            entries[static_cast<std::size_t>(entry.lru_next)].lru_prev =
+                entry.lru_prev;
+        } else {
+            lru_tail = entry.lru_prev;
+        }
+        entry.lru_prev = -1;
+        entry.lru_next = -1;
+    }
+
+    void lru_push_front_locked(std::size_t idx) {
+        Entry& entry = entries[idx];
+        entry.lru_prev = -1;
+        entry.lru_next = lru_head;
+        if (lru_head >= 0) {
+            entries[static_cast<std::size_t>(lru_head)].lru_prev =
+                static_cast<std::int64_t>(idx);
+        }
+        lru_head = static_cast<std::int64_t>(idx);
+        if (lru_tail < 0) {
+            lru_tail = static_cast<std::int64_t>(idx);
+        }
+    }
+
     void touch_locked(std::size_t idx) {
-        Entry& entry = entries[idx];
-        if (!entry.in_lru) {
+        if (lru_head == static_cast<std::int64_t>(idx)) {
             return;
         }
-        lru.splice(lru.begin(), lru, entry.lru_it);
+        lru_unlink_locked(idx);
+        lru_push_front_locked(idx);
     }
 
-    void insert_lru_locked(std::size_t idx) {
-        Entry& entry = entries[idx];
-        lru.push_front(idx);
-        entry.lru_it = lru.begin();
-        entry.in_lru = true;
-    }
-
-    void remove_lru_locked(std::size_t idx) {
-        Entry& entry = entries[idx];
-        if (entry.in_lru) {
-            lru.erase(entry.lru_it);
-            entry.in_lru = false;
-        }
-    }
-
-    // First-fit over the address-ordered free list. Caller holds mutex_.
-    bool alloc_locked(std::uint64_t bytes, std::uint64_t* offset_out) {
-        for (auto it = free_blocks.begin(); it != free_blocks.end(); ++it) {
-            if (it->second < bytes) {
-                continue;
-            }
-            const std::uint64_t offset = it->first;
-            const std::uint64_t remainder = it->second - bytes;
-            free_blocks.erase(it);
-            if (remainder > 0) {
-                free_blocks.emplace(offset + bytes, remainder);
-            }
-            *offset_out = offset;
-            return true;
-        }
-        return false;
-    }
-
-    // Returns a block to the free list, coalescing with both neighbours.
-    // Caller holds mutex_.
-    void free_locked(std::uint64_t offset, std::uint64_t bytes) {
-        if (bytes == 0) {
-            return;
-        }
-        auto next = free_blocks.lower_bound(offset);
-        if (next != free_blocks.begin()) {
-            auto prev = std::prev(next);
-            if (prev->first + prev->second == offset) {
-                prev->second += bytes;
-                offset = prev->first;
-                bytes = prev->second;
-                // `next` may now be adjacent to the merged block.
-                if (next != free_blocks.end() && offset + bytes == next->first) {
-                    prev->second += next->second;
-                    free_blocks.erase(next);
-                }
-                return;
-            }
-        }
-        if (next != free_blocks.end() && offset + bytes == next->first) {
-            const std::uint64_t merged = bytes + next->second;
-            free_blocks.erase(next);
-            free_blocks.emplace(offset, merged);
-            return;
-        }
-        free_blocks.emplace(offset, bytes);
-    }
-
-    // Evicts the least-recently-used entry that is resident, unleased and
-    // unpinned. Returns false when no entry is evictable.
-    bool evict_one_locked() {
-        for (auto it = lru.rbegin(); it != lru.rend(); ++it) {
-            Entry& entry = entries[*it];
-            if (!entry.resident || entry.refcount > 0 || entry.pin_count > 0) {
-                continue;
-            }
-            const std::size_t victim = *it;
-            remove_lru_locked(victim);
-            entry.resident = false;
-            --resident_entries;
-            resident_bytes -= entry.region_bytes;
-            free_locked(entry.region_offset, entry.region_bytes);
-            entry.region_offset = 0;
-            entry.region_bytes = 0;
-            ++evictions;
-            return true;
-        }
-        return false;
-    }
-
-    // Allocates `bytes` of region space, evicting LRU entries until a
-    // contiguous block fits. Caller holds mutex_.
+    // Ensures a contiguous block of `bytes` exists, evicting LRU
+    // victims only when the simulated result actually fits: simulate
+    // freeing victims (LRU first, skipping leased/pinned entries) into
+    // a scratch free list, and only commit evictions once some block
+    // fits. If nothing fits, nothing is evicted. Caller holds mutex_.
     bool ensure_space_locked(std::uint64_t bytes, std::uint64_t* offset_out) {
         if (bytes > capacity_bytes) {
             return false;
         }
-        while (true) {
-            if (alloc_locked(bytes, offset_out)) {
-                return true;
+        if (free_alloc(free_blocks, bytes, offset_out)) {
+            return true;
+        }
+        sim_victims.clear();
+        for (std::int64_t cur = lru_tail; cur >= 0;) {
+            const std::size_t idx = static_cast<std::size_t>(cur);
+            const Entry& entry = entries[idx];
+            const std::int64_t prev = entry.lru_prev;
+            if (entry.resident && entry.refcount == 0 && entry.pin_count == 0) {
+                sim_victims.push_back(idx);
             }
-            if (!evict_one_locked()) {
-                return false;
+            cur = prev;
+        }
+        if (sim_victims.empty()) {
+            return false;
+        }
+        sim_free = free_blocks;
+        std::size_t chosen = 0;
+        bool fits = false;
+        for (; chosen < sim_victims.size(); ++chosen) {
+            const Entry& victim = entries[sim_victims[chosen]];
+            free_release(sim_free, victim.region_offset, victim.region_bytes);
+            if (free_fits(sim_free, bytes)) {
+                fits = true;
+                ++chosen;
+                break;
             }
         }
+        if (!fits) {
+            return false;
+        }
+        for (std::size_t i = 0; i < chosen; ++i) {
+            const std::size_t victim_idx = sim_victims[i];
+            Entry& victim = entries[victim_idx];
+            lru_unlink_locked(victim_idx);
+            victim.resident = false;
+            --resident_entries;
+            resident_bytes -= victim.region_bytes;
+            free_release(free_blocks, victim.region_offset, victim.region_bytes);
+            victim.region_offset = 0;
+            victim.region_bytes = 0;
+            ++evictions;
+        }
+        return free_alloc(free_blocks, bytes, offset_out);
     }
 
     [[nodiscard]] ExpertSlotView slot_view_locked(std::size_t idx) const {
@@ -232,116 +430,300 @@ struct ExpertCache::Impl {
         return view;
     }
 
-    // Marks an entry loading and registers its read. Caller holds mutex_.
-    [[nodiscard]] ReadOp begin_load_locked(std::size_t idx, std::uint64_t offset) {
+    // Marks an entry queued for loading. Caller holds mutex_. Returns
+    // false only when the namespaced tag range is exhausted.
+    bool register_load_locked(std::size_t idx, std::uint64_t offset,
+                              bool from_prefetch) {
+        if (next_tag_seq >= kTagRangeSize) {
+            return false;
+        }
         const Info& info = infos[idx];
         Entry& entry = entries[idx];
-        const std::uint64_t tag = next_tag++;
-        if (next_tag == 0) {  // wrapped; tags only need uniqueness among live reads
-            next_tag = 1;
-        }
+        entry.tag = tag_base + next_tag_seq++;
         entry.loading = true;
+        entry.submitted = false;
         entry.resident = false;
+        entry.from_prefetch = from_prefetch;
         entry.region_offset = offset;
         entry.region_bytes = info.bytes;
         entry.load_status = Status::ok();
-        pending.emplace(tag, idx);
-        ReadOp op;
-        op.fd = fd;
-        op.offset = info.file_offset;
-        op.bytes = info.bytes;
-        op.dst = region.data() + static_cast<std::ptrdiff_t>(offset);
-        op.tag = tag;
-        return op;
+        ++queued_count;
+        return true;
     }
 
-    // Undoes begin_load_locked after a failed pager submit.
-    void cancel_load_locked(std::size_t idx, std::uint64_t tag, Status status) {
+    // Fails a queued (never submitted) load and returns its block.
+    // Caller holds mutex_.
+    void cancel_queued_locked(std::size_t idx, Status status) {
         Entry& entry = entries[idx];
-        pending.erase(tag);
+        if (!entry.loading) {
+            return;  // recorded for rollback but never registered
+        }
+        if (!entry.submitted) {
+            --queued_count;
+        }
         entry.loading = false;
+        entry.submitted = false;
         entry.load_status = status;
-        free_locked(entry.region_offset, entry.region_bytes);
+        entry.tag = 0;
+        free_release(free_blocks, entry.region_offset, entry.region_bytes);
         entry.region_offset = 0;
         entry.region_bytes = 0;
     }
 
-    // Processes one completed read. Foreign tags (results this cache did
-    // not submit) are ignored. Caller holds mutex_.
-    void dispatch_locked(const ReadResult& result) {
-        const auto found = pending.find(result.tag);
-        if (found == pending.end()) {
-            return;
-        }
-        const std::size_t idx = found->second;
-        pending.erase(found);
-        bytes_read += result.bytes;
-        Entry& entry = entries[idx];
-        entry.loading = false;
-        if (result.status.is_ok() && result.bytes == entry.region_bytes) {
-            entry.resident = true;
-            entry.load_status = Status::ok();
-            ++resident_entries;
-            resident_bytes += entry.region_bytes;
-            if (entry.pin_count > 0) {
-                ++pinned_resident;
+    [[nodiscard]] std::int64_t find_pending_slot_locked(std::uint64_t tag) const {
+        for (std::size_t i = 0; i < pending_slots.size(); ++i) {
+            if (pending_slots[i].used && pending_slots[i].tag == tag) {
+                return static_cast<std::int64_t>(i);
             }
-            insert_lru_locked(idx);
-        } else {
-            entry.load_status = result.status.is_ok()
-                                    ? Status::error(StatusCode::IoError,
-                                                    "expert read returned short")
-                                    : result.status;
-            free_locked(entry.region_offset, entry.region_bytes);
-            entry.region_offset = 0;
-            entry.region_bytes = 0;
         }
+        return -1;
     }
 
-    void collector_loop() {
-        while (!stopping.load(std::memory_order_relaxed)) {
-            ReadResult buffer[64];
-            auto got = pager->wait(buffer, 20);
-            if (!got || got->empty()) {
+    // True when a queued load could be submitted right now under the
+    // self-throttle. Caller holds mutex_.
+    [[nodiscard]] bool feedable_locked() const {
+        if (outstanding_ops >= kMaxOutstandingOps) {
+            return false;
+        }
+        for (const Entry& candidate : entries) {
+            if (!candidate.loading || candidate.submitted) {
                 continue;
             }
-            {
-                std::lock_guard lock(mutex);
-                for (const ReadResult& result : *got) {
-                    dispatch_locked(result);
-                }
+            if (outstanding_ops > 0 &&
+                outstanding_bytes + candidate.region_bytes >
+                    kMaxOutstandingBytes) {
+                continue;
             }
-            cv.notify_all();
+            return true;
         }
+        return false;
     }
 
-    bool start_collector() {
+    // Submits one queued load if the throttle allows. Runs only on the
+    // feeder thread; the pager submit happens with no cache lock held,
+    // so a wave-block there stalls only this thread. Returns true when
+    // an op was processed (submitted or failed-and-cleaned), false
+    // when there is nothing to do right now. Never throws.
+    bool feed_once() noexcept {
         try {
-            collector = std::thread([this] { collector_loop(); });
-            collector_started = true;
-            return true;
+            if (pager == nullptr) {
+                return false;
+            }
+            {
+                ReadOp op;
+                std::size_t idx = 0;
+                std::uint64_t slot = 0;
+                bool from_prefetch = false;
+                {
+                    std::lock_guard lock(mutex);
+                    if (outstanding_ops >= kMaxOutstandingOps) {
+                        return false;
+                    }
+                    std::int64_t chosen = -1;
+                    for (std::size_t i = 0; i < entries.size(); ++i) {
+                        const Entry& candidate = entries[i];
+                        if (!candidate.loading || candidate.submitted) {
+                            continue;
+                        }
+                        if (outstanding_ops > 0 &&
+                            outstanding_bytes + candidate.region_bytes >
+                                kMaxOutstandingBytes) {
+                            continue;  // a later, smaller load may fit
+                        }
+                        chosen = static_cast<std::int64_t>(i);
+                        break;
+                    }
+                    if (chosen < 0) {
+                        return false;
+                    }
+                    idx = static_cast<std::size_t>(chosen);
+                    std::int64_t free_slot = -1;
+                    for (std::size_t i = 0; i < pending_slots.size(); ++i) {
+                        if (!pending_slots[i].used) {
+                            free_slot = static_cast<std::int64_t>(i);
+                            break;
+                        }
+                    }
+                    if (free_slot < 0) {
+                        return false;  // unreachable while outstanding <= 16 < slots
+                    }
+                    slot = static_cast<std::uint64_t>(free_slot);
+                    Entry& entry = entries[idx];
+                    const Info& info = infos[idx];
+                    pending_slots[slot] = PendingSlot{true, entry.tag, idx};
+                    entry.submitted = true;
+                    from_prefetch = entry.from_prefetch;
+                    --queued_count;
+                    ++outstanding_ops;
+                    outstanding_bytes += entry.region_bytes;
+                    ++reads_submitted;
+                    if (from_prefetch) {
+                        ++prefetches_submitted;
+                    }
+                    op.fd = fd;
+                    op.offset = info.file_offset;
+                    op.bytes = entry.region_bytes;
+                    op.dst = region.data() +
+                             static_cast<std::ptrdiff_t>(entry.region_offset);
+                    op.tag = entry.tag;
+                }
+
+                const Status submitted =
+                    pager->submit(std::span<const ReadOp>{&op, 1});
+                if (submitted.is_ok()) {
+                    return true;
+                }
+                {
+                    std::lock_guard lock(mutex);
+                    pending_slots[slot].used = false;
+                    if (outstanding_ops > 0) {
+                        --outstanding_ops;
+                    }
+                    Entry& entry = entries[idx];
+                    outstanding_bytes =
+                        entry.region_bytes <= outstanding_bytes
+                            ? outstanding_bytes - entry.region_bytes
+                            : 0;
+                    if (reads_submitted > 0) {
+                        --reads_submitted;
+                    }
+                    if (from_prefetch && prefetches_submitted > 0) {
+                        --prefetches_submitted;
+                    }
+                    entry.loading = false;
+                    entry.submitted = false;
+                    entry.load_status = submitted;
+                    entry.tag = 0;
+                    free_release(free_blocks, entry.region_offset,
+                                 entry.region_bytes);
+                    entry.region_offset = 0;
+                    entry.region_bytes = 0;
+                }
+                cv.notify_all();
+                return true;
+            }
         } catch (...) {
-            collector_started = false;
+            // Queued entries stay queued; the next completion or
+            // registration signal retries them.
             return false;
         }
     }
 
-    // Waits for outstanding reads to be dispatched (none can be started
-    // concurrently: destruction must not race other calls), then stops
-    // and joins the collector.
-    void shutdown() {
-        if (!collector_started) {
-            return;
+    // Cache-owned feeder thread: submits queued loads as the throttle
+    // allows, blocking in pager submit only on this thread -- never on
+    // the pager's shared dispatcher thread (where the handler runs) and
+    // never under mutex_. Waits on feeder_cv (same mutex_) for a
+    // feedable load or shutdown.
+    void feeder_loop() noexcept {
+        while (true) {
+            {
+                std::unique_lock lock(mutex);
+                feeder_cv.wait(lock, [this] {
+                    return feeder_stop || feedable_locked();
+                });
+                if (feeder_stop) {
+                    return;
+                }
+            }
+            if (!feed_once()) {
+                // feedable_locked() just passed, so this is unreachable
+                // in practice; never spin.
+                std::unique_lock lock(mutex);
+                feeder_cv.wait_for(lock, std::chrono::milliseconds(1));
+            }
         }
-        {
-            std::unique_lock lock(mutex);
-            cv.wait(lock, [this] { return pending.empty(); });
+    }
+
+    // Completion path, invoked on the pager's dispatcher thread via
+    // the registered handler. Returns true when the result belongs to
+    // this cache (consumed), false for foreign tags (left for wait()).
+    // Never throws.
+    bool handle_result(const ReadResult& result) noexcept {
+        if (result.tag < tag_base || result.tag >= tag_base + kTagRangeSize) {
+            return false;
         }
-        stopping.store(true, std::memory_order_relaxed);
-        if (collector.joinable()) {
-            collector.join();
+        try {
+            {
+                std::lock_guard lock(mutex);
+                const std::int64_t slot = find_pending_slot_locked(result.tag);
+                if (slot < 0) {
+                    return false;
+                }
+                const std::size_t idx =
+                    pending_slots[static_cast<std::size_t>(slot)].idx;
+                pending_slots[static_cast<std::size_t>(slot)].used = false;
+                Entry& entry = entries[idx];
+                const std::uint32_t region_bytes = entry.region_bytes;
+                if (outstanding_ops > 0) {
+                    --outstanding_ops;
+                }
+                outstanding_bytes = region_bytes <= outstanding_bytes
+                                        ? outstanding_bytes - region_bytes
+                                        : 0;
+                bytes_read += result.bytes;
+                entry.loading = false;
+                entry.submitted = false;
+                entry.tag = 0;
+                if (result.status.is_ok() && result.bytes == region_bytes) {
+                    entry.resident = true;
+                    entry.load_status = Status::ok();
+                    ++resident_entries;
+                    resident_bytes += region_bytes;
+                    if (entry.pin_count > 0) {
+                        ++pinned_resident;
+                    }
+                    lru_push_front_locked(idx);
+                } else {
+                    entry.load_status =
+                        result.status.is_ok()
+                            ? Status::error(StatusCode::IoError,
+                                            "expert read returned short")
+                            : result.status;
+                    free_release(free_blocks, entry.region_offset, region_bytes);
+                    entry.region_offset = 0;
+                    entry.region_bytes = 0;
+                }
+            }
+            cv.notify_all();
+            signal_feeder();  // freed capacity may admit queued loads;
+                              // feeding itself happens on the feeder
+                              // thread, never here on the dispatcher
+            return true;
+        } catch (...) {
+            // Fail the entry (best effort) and consume the result so a
+            // misbehaving allocation path can never strand the entry
+            // in `loading` or leak the result to wait() consumers.
+            try {
+                std::lock_guard lock(mutex);
+                const std::int64_t slot = find_pending_slot_locked(result.tag);
+                if (slot >= 0) {
+                    const std::size_t idx =
+                        pending_slots[static_cast<std::size_t>(slot)].idx;
+                    pending_slots[static_cast<std::size_t>(slot)].used = false;
+                    Entry& entry = entries[idx];
+                    if (outstanding_ops > 0) {
+                        --outstanding_ops;
+                    }
+                    outstanding_bytes =
+                        entry.region_bytes <= outstanding_bytes
+                            ? outstanding_bytes - entry.region_bytes
+                            : 0;
+                    entry.loading = false;
+                    entry.submitted = false;
+                    entry.tag = 0;
+                    entry.load_status = Status::error(
+                        StatusCode::IoError, "expert read failed");
+                    free_release(free_blocks, entry.region_offset,
+                                 entry.region_bytes);
+                    entry.region_offset = 0;
+                    entry.region_bytes = 0;
+                }
+            } catch (...) {
+            }
+            cv.notify_all();
+            signal_feeder();
+            return true;
         }
-        collector_started = false;
     }
 
     [[nodiscard]] Result<ExpertSlotView> load_or_join(ExpertKey key,
@@ -350,8 +732,8 @@ struct ExpertCache::Impl {
                               std::chrono::milliseconds(timeout_ms);
         bool counted = false;
         while (true) {
-            std::optional<ReadOp> op;
-            std::size_t op_idx = 0;
+            bool register_loader = false;
+            std::size_t register_idx = 0;
             {
                 std::unique_lock lock(mutex);
                 const auto found = find_locked(key);
@@ -388,30 +770,27 @@ struct ExpertCache::Impl {
                         counted = true;
                     }
                     const bool done = cv.wait_until(lock, deadline, [&] {
-                        return entries[idx].resident || !entries[idx].loading ||
-                               stopping.load(std::memory_order_relaxed);
+                        return entries[idx].resident || !entries[idx].loading;
                     });
                     if (!done && !entries[idx].resident && entries[idx].loading) {
                         return Result<ExpertSlotView>::error(
                             StatusCode::Cancelled,
                             "expert acquire timed out waiting for in-flight read");
                     }
-                    if (entries[idx].resident) {
-                        continue;
-                    }
-                    if (stopping.load(std::memory_order_relaxed)) {
-                        return Result<ExpertSlotView>::error(
-                            StatusCode::Cancelled, "expert cache is shutting down");
-                    }
-                    // The joined read failed; loop to become the loader.
+                    // Resident (loop returns it as a hit) or failed
+                    // (loop retries as the loader).
                     continue;
                 }
-                // Miss: initiate the load ourselves.
+                // Miss: register the load; the feeder submits it.
                 std::uint64_t offset = 0;
                 if (!ensure_space_locked(info.bytes, &offset)) {
                     return Result<ExpertSlotView>::error(
                         StatusCode::OutOfMemory,
                         "no evictable expert entry can make room");
+                }
+                if (!register_load_locked(idx, offset, false)) {
+                    return Result<ExpertSlotView>::error(
+                        StatusCode::Internal, "expert read tag range exhausted");
                 }
                 if (!counted) {
                     ++misses;
@@ -420,101 +799,102 @@ struct ExpertCache::Impl {
                     }
                     counted = true;
                 }
-                op = begin_load_locked(idx, offset);
-                op_idx = idx;
+                register_loader = true;
+                register_idx = idx;
             }
-
-            const Status submitted = pager->submit(
-                std::span<const ReadOp>{&*op, 1});
-            if (!submitted.is_ok()) {
-                {
-                    std::lock_guard lock(mutex);
-                    cancel_load_locked(op_idx, op->tag, submitted);
+            if (register_loader) {
+                signal_feeder();
+                std::unique_lock lock(mutex);
+                cv.wait_until(lock, deadline, [&] {
+                    return entries[register_idx].resident ||
+                           !entries[register_idx].loading;
+                });
+                Entry& entry = entries[register_idx];
+                if (entry.resident) {
+                    ++entry.refcount;
+                    ++outstanding_refs;
+                    touch_locked(register_idx);
+                    return Result<ExpertSlotView>::ok(
+                        slot_view_locked(register_idx));
                 }
-                cv.notify_all();
-                return Result<ExpertSlotView>::error(submitted);
+                if (entry.loading) {
+                    return Result<ExpertSlotView>::error(
+                        StatusCode::Cancelled,
+                        "expert acquire timed out waiting for read");
+                }
+                const Status status =
+                    entry.load_status.is_ok()
+                        ? Status::error(StatusCode::IoError, "expert read failed")
+                        : entry.load_status;
+                return Result<ExpertSlotView>::error(status);
             }
-            {
-                std::lock_guard lock(mutex);
-                ++reads_submitted;
-            }
-
-            std::unique_lock lock(mutex);
-            cv.wait_until(lock, deadline, [&] {
-                return entries[op_idx].resident || !entries[op_idx].loading ||
-                       stopping.load(std::memory_order_relaxed);
-            });
-            Entry& entry = entries[op_idx];
-            if (entry.resident) {
-                ++entry.refcount;
-                ++outstanding_refs;
-                touch_locked(op_idx);
-                return Result<ExpertSlotView>::ok(slot_view_locked(op_idx));
-            }
-            if (entry.loading) {
-                return Result<ExpertSlotView>::error(
-                    StatusCode::Cancelled,
-                    "expert acquire timed out waiting for read");
-            }
-            const Status status = entry.load_status.is_ok()
-                                      ? Status::error(StatusCode::IoError,
-                                                      "expert read failed")
-                                      : entry.load_status;
-            return Result<ExpertSlotView>::error(status);
         }
     }
 
     Status prefetch_impl(std::span<const ExpertKey> keys) {
-        // Dedupe within the batch outside the lock.
-        std::vector<ExpertKey> sorted(keys.begin(), keys.end());
-        std::sort(sorted.begin(), sorted.end());
-        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
-
-        std::vector<ReadOp> ops;
-        std::vector<std::size_t> op_indices;
-        ops.reserve(sorted.size());
-        op_indices.reserve(sorted.size());
-        for (const ExpertKey key : sorted) {
-            std::lock_guard lock(mutex);
-            const auto found = find_locked(key);
-            if (!found) {
-                continue;  // best-effort: unknown keys are skipped
-            }
-            const std::size_t idx = *found;
-            const Info& info = infos[idx];
-            Entry& entry = entries[idx];
-            if (entry.resident || entry.loading) {
-                continue;
-            }
-            if (info.bytes > capacity_bytes) {
-                continue;  // oversized: skipped, not a batch failure
-            }
-            std::uint64_t offset = 0;
-            if (!ensure_space_locked(info.bytes, &offset)) {
-                continue;  // no room right now: skipped
-            }
-            ops.push_back(begin_load_locked(idx, offset));
-            op_indices.push_back(idx);
-        }
-        if (ops.empty()) {
-            return Status::ok();
-        }
-        const Status submitted = pager->submit(ops);
-        if (!submitted.is_ok()) {
-            {
-                std::lock_guard lock(mutex);
-                for (std::size_t i = 0; i < ops.size(); ++i) {
-                    cancel_load_locked(op_indices[i], ops[i].tag, submitted);
-                }
-            }
-            cv.notify_all();
-            return submitted;
-        }
         {
             std::lock_guard lock(mutex);
-            reads_submitted += ops.size();
-            prefetches_submitted += ops.size();
+            prefetch_registered.clear();
+            try {
+                prefetch_keys.assign(keys.begin(), keys.end());
+                std::sort(prefetch_keys.begin(), prefetch_keys.end());
+                prefetch_keys.erase(
+                    std::unique(prefetch_keys.begin(), prefetch_keys.end()),
+                    prefetch_keys.end());
+                for (const ExpertKey key : prefetch_keys) {
+                    const auto found = find_locked(key);
+                    if (!found) {
+                        continue;  // best-effort: unknown keys are skipped
+                    }
+                    const std::size_t idx = *found;
+                    const Info& info = infos[idx];
+                    Entry& entry = entries[idx];
+                    if (entry.resident || entry.loading) {
+                        continue;
+                    }
+                    if (info.bytes > capacity_bytes) {
+                        continue;  // oversized: skipped, not a batch failure
+                    }
+                    // Record the entry for rollback BEFORE any call
+                    // that could throw or mutate state: if push_back
+                    // itself throws, this entry is untouched and the
+                    // rollback below only undoes earlier registrations.
+                    prefetch_registered.push_back(idx);
+                    std::uint64_t offset = 0;
+                    if (!ensure_space_locked(info.bytes, &offset)) {
+                        prefetch_registered.pop_back();
+                        continue;  // no room right now: skipped
+                    }
+                    if (!register_load_locked(idx, offset, true)) {
+                        free_release(free_blocks, offset, info.bytes);
+                        prefetch_registered.pop_back();
+                        continue;  // tag range exhausted (unreachable)
+                    }
+                }
+            } catch (const std::bad_alloc&) {
+                // Roll the whole batch back: feeder (which needs this
+                // mutex) cannot have submitted any of it yet.
+                for (const std::size_t idx : prefetch_registered) {
+                    cancel_queued_locked(
+                        idx, Status::error(StatusCode::OutOfMemory,
+                                           "expert prefetch registration failed"));
+                }
+                prefetch_registered.clear();
+                return Status::error(StatusCode::OutOfMemory,
+                                     "expert prefetch registration failed");
+            } catch (...) {
+                for (const std::size_t idx : prefetch_registered) {
+                    cancel_queued_locked(
+                        idx, Status::error(StatusCode::Internal,
+                                           "expert prefetch registration failed"));
+                }
+                prefetch_registered.clear();
+                return Status::error(StatusCode::Internal,
+                                     "expert prefetch registration failed");
+            }
+            prefetch_registered.clear();
         }
+        signal_feeder();
         return Status::ok();
     }
 
@@ -617,9 +997,14 @@ void ExpertLease::release() noexcept {
 // ExpertCache
 // ---------------------------------------------------------------------------
 
-ExpertCache::ExpertCache(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+ExpertCache::ExpertCache(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
-ExpertCache::~ExpertCache() = default;
+// Handler stays registered while outstanding reads drain, then clears.
+ExpertCache::~ExpertCache() {
+    if (impl_) {
+        impl_->shutdown();
+    }
+}
 
 Result<std::unique_ptr<ExpertCache>> ExpertCache::create(const Manifest& manifest,
                                                          Arena& arena, Pager& pager,
@@ -650,7 +1035,7 @@ Result<std::unique_ptr<ExpertCache>> ExpertCache::create(const Manifest& manifes
             return Result<std::unique_ptr<ExpertCache>>::error(region.status());
         }
 
-        auto impl = std::make_unique<Impl>();
+        auto impl = std::make_shared<Impl>();
         impl->config = config;
         impl->capacity_bytes = capacity;
         impl->pager = &pager;
@@ -662,13 +1047,33 @@ Result<std::unique_ptr<ExpertCache>> ExpertCache::create(const Manifest& manifes
         impl->infos.reserve(count);
         impl->entries.reserve(count);
         impl->index.reserve(count * 2);
+        // Free blocks never exceed one per allocated entry plus one.
+        impl->free_blocks.reserve(count + 2);
+        impl->sim_free.reserve(count + 2);
+        impl->sim_victims.reserve(count);
+        impl->pending_slots.assign(kPendingSlots, Impl::PendingSlot{});
+        impl->prefetch_keys.reserve(kPrefetchScratchReserve);
+        impl->prefetch_registered.reserve(kPrefetchScratchReserve);
         for (const ExpertIndexEntry& expert : manifest.experts()) {
-            const std::uint64_t slice_sum =
-                expert.gate_bytes + expert.up_bytes + expert.down_bytes;
+            const bool slice_overflow =
+                expert.gate_bytes > UINT64_MAX - expert.up_bytes ||
+                expert.gate_bytes + expert.up_bytes >
+                    UINT64_MAX - expert.down_bytes;
+            const std::uint64_t slice_sum = slice_overflow
+                                                ? 1
+                                                : expert.gate_bytes +
+                                                      expert.up_bytes +
+                                                      expert.down_bytes;
+            const std::uint64_t aligned_unpadded =
+                expert.unpadded_bytes > UINT64_MAX - (kAlign - 1)
+                    ? 0
+                    : (expert.unpadded_bytes + kAlign - 1) &
+                          ~(kAlign - 1);
             if (expert.bytes == 0 || expert.bytes % kAlign != 0 ||
                 expert.offset % kAlign != 0 || expert.gate_bytes == 0 ||
                 expert.up_bytes == 0 || expert.down_bytes == 0 ||
-                slice_sum != expert.unpadded_bytes) {
+                slice_overflow || slice_sum != expert.unpadded_bytes ||
+                aligned_unpadded != expert.bytes) {
                 return Result<std::unique_ptr<ExpertCache>>::error(
                     StatusCode::InvalidArgument,
                     "manifest expert entry failed cache validation");
@@ -691,14 +1096,54 @@ Result<std::unique_ptr<ExpertCache>> ExpertCache::create(const Manifest& manifes
             impl->infos.push_back(info);
             impl->entries.emplace_back();
         }
-        impl->free_blocks.emplace(0, capacity);
+        impl->free_blocks.push_back(FreeBlock{0, capacity});
+
+        // Allocate a disjoint tag range, then register the completion
+        // handler and start the feeder -- all before the cache is
+        // exposed, so no read can be submitted before its completion
+        // path exists. Any failure below destroys `impl`, whose
+        // shutdown unregisters the handler, joins the feeder and
+        // recycles the tag range: nothing leaks.
+        const auto tag_base = allocate_tag_base();
+        if (!tag_base) {
+            return Result<std::unique_ptr<ExpertCache>>::error(
+                StatusCode::Unsupported, "expert cache tag range exhausted");
+        }
+        impl->tag_base = *tag_base;
+        const std::uint64_t base = *tag_base;
+        const std::weak_ptr<Impl> weak = impl;
+        const std::uint64_t handler_id = pager.register_result_handler(
+            [weak, base](const ReadResult& result) {
+                // Fast path first: foreign tags are declined before
+                // touching any cache state.
+                if (result.tag < base || result.tag >= base + kTagRangeSize) {
+                    return false;
+                }
+                const auto self = weak.lock();
+                if (!self) {
+                    // Own range, dead cache: discard consume-style so
+                    // the result never reaches wait() consumers.
+                    return true;
+                }
+                return self->handle_result(result);
+            });
+        if (handler_id == 0) {
+            return Result<std::unique_ptr<ExpertCache>>::error(
+                StatusCode::OutOfMemory,
+                "failed to register expert cache result handler");
+        }
+        impl->handler_id = handler_id;
+        impl->handler_registered = true;
+        if (!impl->start_feeder()) {
+            return Result<std::unique_ptr<ExpertCache>>::error(
+                StatusCode::Internal, "failed to start expert cache feeder");
+        }
 
         auto cache = std::unique_ptr<ExpertCache>(new ExpertCache(std::move(impl)));
-        if (!cache->impl_->start_collector()) {
-            return Result<std::unique_ptr<ExpertCache>>::error(
-                StatusCode::Internal, "failed to start expert cache collector");
-        }
         return Result<std::unique_ptr<ExpertCache>>::ok(std::move(cache));
+    } catch (const std::bad_alloc&) {
+        return Result<std::unique_ptr<ExpertCache>>::error(
+            StatusCode::OutOfMemory, "expert cache creation failed");
     } catch (...) {
         return Result<std::unique_ptr<ExpertCache>>::error(
             StatusCode::Internal, "expert cache creation failed");

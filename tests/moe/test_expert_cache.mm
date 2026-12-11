@@ -236,6 +236,35 @@ std::filesystem::path make_bundle(const std::filesystem::path& root) {
     return dir;
 }
 
+// Same manifest as the main bundle, but experts_4k.bin is truncated to
+// a single 4 KiB page so reads past it fail short (IoError).
+std::filesystem::path make_truncated_bundle(const std::filesystem::path& root) {
+    const std::filesystem::path dir = root / "truncated";
+    std::filesystem::create_directories(dir);
+    std::uint64_t experts_bytes = 0;
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+        for (std::uint32_t e = 0; e < kExpertsPerLayer; ++e) {
+            experts_bytes += padded_for(l, e);
+        }
+    }
+    {
+        std::ofstream out(dir / "manifest.json", std::ios::binary);
+        out << build_manifest_json(experts_bytes);
+        CHECK(out.good());
+    }
+    {
+        std::ofstream out(dir / "experts_4k.bin", std::ios::binary);
+        std::vector<std::byte> page(4096);
+        for (std::size_t i = 0; i < page.size(); ++i) {
+            page[i] = pattern_byte(0, i);
+        }
+        out.write(reinterpret_cast<const char*>(page.data()),
+                  static_cast<std::streamsize>(page.size()));
+        CHECK(out.good());
+    }
+    return dir;
+}
+
 // One small arena + pager + cache stack. Declaration order is chosen so
 // destruction runs cache first, then pager, then arena.
 struct Env {
@@ -477,8 +506,10 @@ void test_oom_and_oversize(MetalContext& context, const std::filesystem::path& b
     const ExpertKey small{2, 0};
     const ExpertKey batch[2] = {big, small};
     CHECK(env->cache->prefetch(batch).is_ok());
-    CHECK(env->cache->stats().reads_submitted == 1);
+    // reads_submitted is counted by the feeder thread once it submits;
+    // the joining acquire below makes it deterministic.
     CHECK(acquire_release(*env, small));  // joins/completes the prefetched read
+    CHECK(env->cache->stats().reads_submitted == 1);
     CHECK(env->pager->stats().submitted == 1);
 
     // While both resident entries are leased there is nothing evictable.
@@ -543,6 +574,241 @@ void test_prefetch_dedupe(MetalContext& context, const std::filesystem::path& bu
     std::printf("PASS: prefetch dedupe issues exactly one read per key\n");
 }
 
+void test_shared_pager(MetalContext& context, const std::filesystem::path& bundle) {
+    auto env = make_env(context, bundle, 64ull << 10);
+    CHECK(env->cache != nullptr);
+    if (!env->cache) {
+        return;
+    }
+
+    // Regression: while the cache is alive on the shared pager, a
+    // foreign (KV-style) submit+wait read with its own low tag must be
+    // delivered intact through wait(), never stolen or discarded.
+    const ExpertKey cache_key{2, 0};
+    const ExpertKey batch[1] = {cache_key};
+    CHECK(env->cache->prefetch(batch).is_ok());
+
+    auto foreign_file = env->pager->open((bundle / "experts_4k.bin").string());
+    CHECK(foreign_file.has_value());
+    if (!foreign_file) {
+        return;
+    }
+    using AlignedBuffer = std::unique_ptr<void, decltype(&std::free)>;
+    AlignedBuffer buffer(std::aligned_alloc(4096, 8192), &std::free);
+    CHECK(buffer != nullptr);
+    if (!buffer) {
+        return;
+    }
+    const ExpertKey foreign_key{1, 2};
+    ReadOp op;
+    op.fd = foreign_file->fd();
+    op.offset = offset_for(foreign_key.layer, foreign_key.expert);
+    op.bytes = 8192;
+    op.dst = buffer.get();
+    op.tag = 4242;  // foreign tag, far below the cache's namespaced range
+    const ReadOp ops[1] = {op};
+    CHECK(env->pager->submit(ops).is_ok());
+
+    bool got_foreign = false;
+    for (int attempt = 0; attempt < 100 && !got_foreign; ++attempt) {
+        ReadResult out[8];
+        auto results = env->pager->wait(out, 1000);
+        CHECK(results.has_value());
+        if (!results) {
+            break;
+        }
+        for (const ReadResult& result : *results) {
+            CHECK(result.tag == 4242);
+            CHECK(result.status.is_ok());
+            CHECK(result.bytes == 8192);
+            const auto* bytes = static_cast<const std::byte*>(buffer.get());
+            bool matches = true;
+            for (std::size_t i = 0; i < 8192; ++i) {
+                if (bytes[i] != pattern_byte(global_of(foreign_key), i)) {
+                    matches = false;
+                }
+            }
+            CHECK(matches);
+            got_foreign = true;
+        }
+    }
+    CHECK(got_foreign);
+
+    // The prefetched expert was consumed by the cache handler and never
+    // reached wait(); acquiring it joins/completes that single read.
+    CHECK(acquire_release(*env, cache_key));
+    CHECK(env->pager->drain().is_ok());
+    ExpertCacheStats stats = env->cache->stats();
+    PagerStats pager_stats = env->pager->stats();
+    CHECK(stats.reads_submitted == 1);
+    CHECK(stats.bytes_read == 8192);
+    CHECK(pager_stats.submitted == 2);
+    CHECK(pager_stats.completed == 2);
+    CHECK(pager_stats.bytes_out == 16384);
+
+    // A second cache on the same pager now coexists: the handler list
+    // API allows both registrations, with disjoint tag ranges from the
+    // process-wide allocator. Both acquire correct bytes.
+    ArenaConfig arena2_config{};
+    arena2_config.total_bytes = 4ull << 20;
+    auto arena2_created = Arena::create(context, arena2_config);
+    CHECK(arena2_created.has_value());
+    if (!arena2_created) {
+        return;
+    }
+    auto arena2 = std::move(*arena2_created);
+    ExpertCacheConfig config2{};
+    config2.capacity_bytes = 16ull << 10;
+    auto cache2 = ExpertCache::create(env->manifest, *arena2, *env->pager, config2);
+    CHECK(cache2.has_value());
+    if (!cache2) {
+        return;
+    }
+    auto lease2 = (*cache2)->acquire(ExpertKey{0, 3}, 5000);
+    CHECK(lease2.has_value());
+    if (lease2) {
+        CHECK(slot_matches(lease2->slot));
+    }
+    CHECK(acquire_release(*env, ExpertKey{2, 1}));
+
+    // A foreign wait() read still arrives intact with both caches live.
+    const ExpertKey foreign2_key{3, 3};
+    ReadOp op2;
+    op2.fd = foreign_file->fd();
+    op2.offset = offset_for(foreign2_key.layer, foreign2_key.expert);
+    op2.bytes = 8192;
+    op2.dst = buffer.get();
+    op2.tag = 999;
+    const ReadOp ops2[1] = {op2};
+    CHECK(env->pager->submit(ops2).is_ok());
+    bool got_foreign2 = false;
+    for (int attempt = 0; attempt < 100 && !got_foreign2; ++attempt) {
+        ReadResult out[8];
+        auto results = env->pager->wait(out, 1000);
+        CHECK(results.has_value());
+        if (!results) {
+            break;
+        }
+        for (const ReadResult& result : *results) {
+            CHECK(result.tag == 999);
+            CHECK(result.status.is_ok());
+            CHECK(result.bytes == 8192);
+            const auto* bytes = static_cast<const std::byte*>(buffer.get());
+            bool matches = true;
+            for (std::size_t i = 0; i < 8192; ++i) {
+                if (bytes[i] != pattern_byte(global_of(foreign2_key), i)) {
+                    matches = false;
+                }
+            }
+            CHECK(matches);
+            got_foreign2 = true;
+        }
+    }
+    CHECK(got_foreign2);
+
+    CHECK(env->pager->drain().is_ok());
+    stats = env->cache->stats();
+    const ExpertCacheStats stats2 = (*cache2)->stats();
+    pager_stats = env->pager->stats();
+    CHECK(stats.reads_submitted == 2);   // prefetch {2,0} + acquire {2,1}
+    CHECK(stats.bytes_read == 16384);
+    CHECK(stats2.reads_submitted == 1);  // acquire {0,3}
+    CHECK(stats2.bytes_read == 8192);
+    // 2 cache-1 reads + 1 cache-2 read + 2 foreign reads, all routed.
+    CHECK(pager_stats.submitted == 5);
+    CHECK(pager_stats.completed == 5);
+    CHECK(pager_stats.bytes_out == 5 * 8192);
+    std::printf("PASS: shared pager demux (foreign read intact, two caches coexist)\n");
+}
+
+void test_prefetch_feeder_and_destructor(MetalContext& context,
+                                         const std::filesystem::path& bundle) {
+    // More keys than the cache's outstanding-read throttle (16): the
+    // excess stay queued inside the cache and the feeder thread submits
+    // them as completions free capacity.
+    auto env = make_env(context, bundle, 256ull << 10);
+    CHECK(env->cache != nullptr);
+    if (!env->cache) {
+        return;
+    }
+    std::vector<ExpertKey> keys;
+    for (std::uint32_t layer = 0; layer < kLayers; ++layer) {
+        for (std::uint32_t expert = 0; expert < kExpertsPerLayer; ++expert) {
+            if (layer == 0 && expert == 7) {
+                continue;  // the 32 KiB record
+            }
+            keys.push_back(ExpertKey{static_cast<layer_id>(layer),
+                                     static_cast<expert_id>(expert)});
+        }
+    }
+    CHECK(keys.size() == 31);
+    CHECK(env->cache->prefetch(keys).is_ok());
+    // Acquires of the last and first keys join queued/in-flight loads.
+    CHECK(acquire_release(*env, keys.back()));
+    CHECK(acquire_release(*env, keys.front()));
+    for (const ExpertKey key : keys) {
+        CHECK(acquire_release(*env, key));
+    }
+    const ExpertCacheStats stats = env->cache->stats();
+    CHECK(stats.reads_submitted == 31);
+    CHECK(stats.prefetches_submitted == 31);
+    CHECK(stats.misses == 0);
+    CHECK(stats.resident_entries == 31);
+    CHECK(stats.resident_bytes == 31 * 8192);
+    expect_cache_matches_pager(*env);
+
+    // Destroying the cache right after a prefetch drains the in-flight
+    // reads through the still-registered handler instead of hanging.
+    auto env2 = make_env(context, bundle, 64ull << 10);
+    CHECK(env2->cache != nullptr);
+    if (!env2->cache) {
+        return;
+    }
+    const std::array<ExpertKey, 8> batch = {
+        ExpertKey{0, 0}, ExpertKey{0, 1}, ExpertKey{0, 2}, ExpertKey{0, 3},
+        ExpertKey{0, 4}, ExpertKey{0, 5}, ExpertKey{1, 0}, ExpertKey{1, 1},
+    };
+    CHECK(env2->cache->prefetch(batch).is_ok());
+    env2->cache.reset();
+    CHECK(env2->pager->drain().is_ok());
+    const PagerStats stats2 = env2->pager->stats();
+    CHECK(stats2.submitted == 8);
+    CHECK(stats2.completed == 8);
+    CHECK(stats2.bytes_out == 8 * 8192);
+    std::printf("PASS: feeder submits queued prefetches; destructor drains\n");
+}
+
+void test_read_failure(MetalContext& context, const std::filesystem::path& bundle) {
+    auto env = make_env(context, bundle, 64ull << 10);
+    CHECK(env->cache != nullptr);
+    if (!env->cache) {
+        return;
+    }
+    // The experts file ends after 4 KiB: an 8 KiB record reads short.
+    auto first = env->cache->acquire(ExpertKey{0, 0}, 5000);
+    CHECK(!first && first.status().code == StatusCode::IoError);
+    CHECK(!env->cache->is_resident(ExpertKey{0, 0}));
+    ExpertCacheStats stats = env->cache->stats();
+    CHECK(stats.reads_submitted == 1);
+    CHECK(stats.misses == 1);
+    CHECK(stats.bytes_read == 4096);  // partial read accounted
+    CHECK(stats.resident_entries == 0);
+
+    // A failed entry is not stuck: the next acquire retries the read.
+    auto second = env->cache->acquire(ExpertKey{0, 0}, 5000);
+    CHECK(!second && second.status().code == StatusCode::IoError);
+    stats = env->cache->stats();
+    CHECK(stats.reads_submitted == 2);
+    CHECK(stats.misses == 2);
+    CHECK(env->pager->stats().submitted == 2);
+
+    // A record entirely past EOF fails the same way, with zero bytes.
+    auto past_eof = env->cache->acquire(ExpertKey{0, 1}, 5000);
+    CHECK(!past_eof && past_eof.status().code == StatusCode::IoError);
+    CHECK(env->cache->stats().reads_submitted == 3);
+    std::printf("PASS: short read is IoError, entry not resident, retry works\n");
+}
+
 void test_concurrent(MetalContext& context, const std::filesystem::path& bundle) {
     auto env = make_env(context, bundle, 64ull << 10);  // holds all seven keys below
     CHECK(env->cache != nullptr);
@@ -605,6 +871,7 @@ int main() {
     std::filesystem::remove_all(root, ec);
     std::filesystem::create_directories(root);
     const std::filesystem::path bundle = make_bundle(root);
+    const std::filesystem::path truncated_bundle = make_truncated_bundle(root);
 
     auto created_context = MetalContext::create();
     CHECK(created_context.has_value());
@@ -620,6 +887,9 @@ int main() {
     test_pin_before_load(*context, bundle);
     test_oom_and_oversize(*context, bundle);
     test_prefetch_dedupe(*context, bundle);
+    test_shared_pager(*context, bundle);
+    test_prefetch_feeder_and_destructor(*context, bundle);
+    test_read_failure(*context, truncated_bundle);
     test_concurrent(*context, bundle);
 
     std::filesystem::remove_all(root, ec);
