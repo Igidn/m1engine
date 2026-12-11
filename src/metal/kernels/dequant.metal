@@ -930,6 +930,11 @@ inline float m1engine_dequantize_elem(const device uchar* blk, uint type_id,
     }
 }
 
+// The entry kernel below is compiled only in this translation unit.
+// Compute kernels that reuse the per-element device functions above
+// define M1ENGINE_DEQUANT_IMPL_ONLY before including this file, so the
+// metallib does not gain a duplicate copy of this kernel symbol.
+#ifndef M1ENGINE_DEQUANT_IMPL_ONLY
 kernel void m1engine_dequantize_block_row(
     device const uchar* src [[buffer(0)]],
     device float* dst [[buffer(1)]],
@@ -944,3 +949,4 @@ kernel void m1engine_dequantize_block_row(
     dst[params.block_index * values + tid] =
         m1engine_dequantize_elem(blk, params.type_id, tid);
 }
+#endif
