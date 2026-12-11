@@ -211,13 +211,10 @@ std::vector<unsigned char> build_gguf(const Vocab& v, std::uint32_t version, boo
     put_u32(buf, version);
     const std::uint64_t extras = with_extras ? 2 : 0;
     const std::uint64_t kv_count = 7 + extras;
-    if (version == 3) {
-        put_u64(buf, 0);           // tensor_count
-        put_u64(buf, kv_count);    // metadata_kv_count
-    } else {
-        put_u32(buf, 0);
-        put_u32(buf, static_cast<std::uint32_t>(kv_count));
-    }
+    // Spec-valid GGUF: both v2 and v3 store tensor_count and
+    // metadata_kv_count as u64.
+    put_u64(buf, 0);           // tensor_count
+    put_u64(buf, kv_count);    // metadata_kv_count
     if (with_extras) {
         put_kv_u32(buf, "general.alignment", 8);
         put_kv_str_array(buf, "dummy.strings", {"one", "two"});
@@ -240,6 +237,123 @@ std::vector<unsigned char> build_gguf(const Vocab& v, std::uint32_t version, boo
     put_kv_u32(buf, "tokenizer.ggml.eos_token_id", *v.eos_token);
     put_kv_str(buf, "tokenizer.chat_template", v.chat_template);
     return buf;
+}
+
+void put_kv_bool(std::vector<unsigned char>& buf, std::string_view key, bool val) {
+    put_str(buf, key);
+    put_u32(buf, 7);
+    buf.push_back(val ? 1 : 0);
+}
+void put_kv_u64(std::vector<unsigned char>& buf, std::string_view key, std::uint64_t val) {
+    put_str(buf, key);
+    put_u32(buf, 10);
+    put_u64(buf, val);
+}
+void put_kv_f64(std::vector<unsigned char>& buf, std::string_view key, double val) {
+    put_str(buf, key);
+    put_u32(buf, 12);
+    std::uint64_t bits;
+    std::memcpy(&bits, &val, 8);
+    put_u64(buf, bits);
+}
+void put_kv_i32_array(std::vector<unsigned char>& buf, std::string_view key,
+                      const std::vector<std::int32_t>& arr) {
+    put_str(buf, key);
+    put_u32(buf, 9);
+    put_u32(buf, 5);
+    put_u64(buf, arr.size());
+    for (std::int32_t x : arr) put_i32(buf, x);
+}
+void put_kv_u8_array(std::vector<unsigned char>& buf, std::string_view key,
+                     const std::vector<unsigned char>& arr) {
+    put_str(buf, key);
+    put_u32(buf, 9);
+    put_u32(buf, 0);
+    put_u64(buf, arr.size());
+    buf.insert(buf.end(), arr.begin(), arr.end());
+}
+void put_kv_f32_array(std::vector<unsigned char>& buf, std::string_view key,
+                      const std::vector<float>& arr) {
+    put_str(buf, key);
+    put_u32(buf, 9);
+    put_u32(buf, 6);
+    put_u64(buf, arr.size());
+    for (float f : arr) put_f32(buf, f);
+}
+void put_kv_empty_string_array(std::vector<unsigned char>& buf, std::string_view key) {
+    put_str(buf, key);
+    put_u32(buf, 9);
+    put_u32(buf, 8);
+    put_u64(buf, 0);
+}
+
+// Spec-valid GGUF (u64 counts for both v2 and v3) with skipped metadata of
+// many types interleaved before/between the wanted tokenizer keys, so the
+// loader's skip path is exercised in CI.
+std::vector<unsigned char> build_gguf_spread(const Vocab& v, std::uint32_t version) {
+    std::vector<unsigned char> buf;
+    buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+    put_u32(buf, version);
+    put_u64(buf, 0);    // tensor_count
+    put_u64(buf, 15);   // metadata_kv_count: 7 wanted + 8 skipped
+    put_kv_bool(buf, "dummy.bool", true);
+    put_kv_str_array(buf, "tokenizer.ggml.tokens", v.tokens);
+    put_kv_u64(buf, "dummy.u64", 0x1122334455667788ull);
+    put_kv_f32_array(buf, "tokenizer.ggml.scores", v.scores);
+    put_kv_f64(buf, "dummy.f64", 3.25);
+    put_kv_str_array(buf, "tokenizer.ggml.merges", v.merges);
+    put_kv_i32_array(buf, "dummy.i32arr", {-1, 0, 42});
+    put_str(buf, "tokenizer.ggml.token_type");
+    put_u32(buf, 9);
+    put_u32(buf, 5);
+    put_u64(buf, v.token_types.size());
+    for (std::int32_t t : v.token_types) put_i32(buf, t);
+    put_kv_u8_array(buf, "dummy.u8arr", {1, 2, 3, 255});
+    put_kv_u32(buf, "tokenizer.ggml.bos_token_id", *v.bos_token);
+    put_kv_f32_array(buf, "dummy.f32arr", {1.5f, -2.5f});
+    put_kv_u32(buf, "tokenizer.ggml.eos_token_id", *v.eos_token);
+    put_kv_empty_string_array(buf, "dummy.empty_strarr");
+    put_kv_i32_array(buf, "dummy.empty_i32arr", {});
+    put_kv_str(buf, "tokenizer.chat_template", v.chat_template);
+    return buf;
+}
+
+// Minimal valid manifest: no tensors and no experts (all file sizes and
+// totals zero), so Manifest::load yields real BundlePaths pointing into
+// the bundle directory.
+const char* minimal_manifest_json() {
+    return R"JSON({
+  "version": 1,
+  "page_size": 4096,
+  "files": {
+    "core_resident.bin": {"bytes": 0},
+    "experts_4k.bin": {"bytes": 0},
+    "expert_index.bin": {"bytes": 0},
+    "engram_ple.bin": {"bytes": 0}
+  },
+  "expert_record": {
+    "size": 24,
+    "format": "<QIHHHHI",
+    "quant_type": "engine enum value of the gate slice quant",
+    "quant_by_name": {"Unknown": 0, "IQ2_XXS": 1, "IQ2_XS": 2, "IQ2_S": 3, "IQ3_S": 4, "IQ4_XS": 5, "IQ4_NL": 6, "Q4_K": 7, "Q5_K": 8, "Q6_K": 9, "Q8_0": 10, "BF16": 11}
+  },
+  "tensors": [],
+  "experts": [],
+  "ple": {"tensor": "per_layer_token_embd.weight", "rows": 0, "row_bytes": 72, "rows_per_page": 56, "pages": 0, "bytes": 0},
+  "totals": {
+    "bytes_by_class": {"Resident": 0, "Mtp": 0, "Expert": 0, "Ple": 0, "Rope": 0, "Other": 0},
+    "bytes_by_file": {"core_resident.bin": 0, "experts_4k.bin": 0, "expert_index.bin": 0, "engram_ple.bin": 0},
+    "tensor_count": 0
+  },
+  "architecture": {"block_count": null, "expert_count": null, "active_experts": null, "q_heads": null, "kv_heads": null, "head_dim": null, "qsa_layers": null, "deltanet_layers": null, "vocab_size": null, "split_count": null}
+}
+)JSON";
+}
+
+bool write_text_file(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream out(path, std::ios::binary);
+    out << text;
+    return static_cast<bool>(out);
 }
 
 bool write_file(const std::filesystem::path& path, const std::vector<unsigned char>& data) {
@@ -457,6 +571,29 @@ int main() {
             auto r = Tokenizer::from_vocab(v);
             CHECK(sec, !r && r.status().code == StatusCode::InvalidArgument);
         }
+        // Empty token strings are rejected for every type; an empty
+        // control token must never reach encode() (it would otherwise
+        // match at every position without advancing).
+        {
+            Vocab v;
+            v.tokens = {"a", "b", ""};
+            v.token_types = {0, 0, 2};
+            auto r = Tokenizer::from_vocab(v);
+            CHECK(sec, !r && r.status().code == StatusCode::InvalidArgument);
+        }
+        {
+            Vocab v;
+            v.tokens = {"a", "b", ""};
+            v.token_types = {0, 0, 0};
+            auto r = Tokenizer::from_vocab(v);
+            CHECK(sec, !r && r.status().code == StatusCode::InvalidArgument);
+        }
+        {
+            Vocab v;
+            v.tokens = {"a", "b", ""};
+            auto r = Tokenizer::from_vocab(v);
+            CHECK(sec, !r && r.status().code == StatusCode::InvalidArgument);
+        }
         // <unk> fallback: symbol 'c' absent from the tiny vocab.
         {
             Vocab v;
@@ -495,12 +632,34 @@ int main() {
         CHECK(sec, encode_or_die(sec, *loaded, "hell") == std::vector<token_id>{id_hell});
         roundtrip(sec, *loaded, "round trip via gguf");
 
-        // Version 2 header (u32 counts).
+        // Version 2 header: spec-valid GGUF stores tensor_count and
+        // metadata_kv_count as u64 in v2 as well as v3. Regression pin:
+        // this file must load (a u32-counts v2 must not be required).
         const auto path2 = root / "tokenizer_v2.gguf";
         CHECK(sec, write_file(path2, build_gguf(fx.vocab, 2, false)));
         auto loaded2 = Tokenizer::load_gguf(path2);
         CHECK(sec, loaded2);
         CHECK(sec, loaded2->vocab().tokens == fx.vocab.tokens);
+        CHECK(sec, loaded2->vocab().merges == fx.vocab.merges);
+        CHECK(sec, encode_or_die(sec, *loaded2, "hell") == std::vector<token_id>{id_hell});
+
+        // Skipped metadata of many types interleaved with wanted keys,
+        // for both spec versions (u64 counts in v2 and v3).
+        for (const std::uint32_t version : {2u, 3u}) {
+            const auto spread_path =
+                root / (version == 2 ? "tokenizer_v2_spread.gguf" : "tokenizer_v3_spread.gguf");
+            CHECK(sec, write_file(spread_path, build_gguf_spread(fx.vocab, version)));
+            auto spread = Tokenizer::load_gguf(spread_path);
+            CHECK(sec, spread);
+            CHECK(sec, spread->vocab().tokens == fx.vocab.tokens);
+            CHECK(sec, spread->vocab().merges == fx.vocab.merges);
+            CHECK(sec, spread->vocab().token_types == fx.vocab.token_types);
+            CHECK(sec, spread->vocab().scores.size() == fx.vocab.scores.size());
+            CHECK(sec, spread->vocab().bos_token == fx.vocab.bos_token);
+            CHECK(sec, spread->vocab().eos_token == fx.vocab.eos_token);
+            CHECK(sec, spread->vocab().chat_template == fx.vocab.chat_template);
+            roundtrip(sec, *spread, "spread skip round trip");
+        }
 
         // Bad magic.
         const auto bad_magic = root / "bad_magic.gguf";
@@ -535,6 +694,32 @@ int main() {
     // --- load(Manifest) ----------------------------------------------------------
     {
         const char* sec = "load_manifest";
+        // Real bundle: a Manifest loaded from a temp bundle dir carries
+        // BundlePaths into that dir; load() must find tokenizer.gguf via
+        // the parent of core_resident, and report NotFound when absent.
+        {
+            const std::filesystem::path bundle = root / "real_bundle";
+            std::filesystem::create_directories(bundle);
+            CHECK(sec, write_text_file(bundle / "manifest.json", minimal_manifest_json()));
+            CHECK(sec, write_file(bundle / "tokenizer.gguf", build_gguf(fx.vocab, 2, false)));
+            auto manifest = m1engine::Manifest::load(bundle);
+            CHECK(sec, manifest);
+            CHECK(sec, manifest->paths().core_resident == bundle / "core_resident.bin");
+            auto loaded = Tokenizer::load(*manifest);
+            CHECK(sec, loaded);
+            CHECK(sec, encode_or_die(sec, *loaded, "hell") == std::vector<token_id>{id_hell});
+            CHECK(sec, loaded->vocab().tokens == fx.vocab.tokens);
+
+            const std::filesystem::path bare = root / "real_bundle_missing";
+            std::filesystem::create_directories(bare);
+            CHECK(sec, write_text_file(bare / "manifest.json", minimal_manifest_json()));
+            auto bare_manifest = m1engine::Manifest::load(bare);
+            CHECK(sec, bare_manifest);
+            auto missing_real = Tokenizer::load(*bare_manifest);
+            CHECK(sec, !missing_real && missing_real.status().code == StatusCode::NotFound);
+        }
+        std::printf("PASS: load(Manifest) real bundle found and missing\n");
+
         // A default Manifest has no bundle paths, so load() falls back to
         // "tokenizer.gguf" relative to the working directory.
         const std::filesystem::path old_cwd = std::filesystem::current_path(ec);

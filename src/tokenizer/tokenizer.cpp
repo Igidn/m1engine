@@ -479,6 +479,11 @@ Result<Tokenizer> Tokenizer::from_vocab(Vocab vocab) {
     if (vocab.tokens.empty()) {
         return Result<Tokenizer>::error(StatusCode::InvalidArgument, "vocab tokens must not be empty");
     }
+    for (const std::string& t : vocab.tokens) {
+        if (t.empty()) {
+            return Result<Tokenizer>::error(StatusCode::InvalidArgument, "vocab token must not be empty");
+        }
+    }
     if (!vocab.scores.empty() && vocab.scores.size() != vocab.tokens.size()) {
         return Result<Tokenizer>::error(StatusCode::InvalidArgument, "vocab scores size mismatch");
     }
@@ -519,7 +524,7 @@ Result<Tokenizer> Tokenizer::from_vocab(Vocab vocab) {
         if (type == 1 && !tok.unk_token_.has_value()) {
             tok.unk_token_ = static_cast<token_id>(i);
         }
-        if (type == 2) {
+        if (type == 2 && !tok.vocab_.tokens[i].empty()) {
             tok.specials_.emplace_back(tok.vocab_.tokens[i], static_cast<token_id>(i));
         }
     }
@@ -578,15 +583,9 @@ Result<Tokenizer> Tokenizer::load_gguf(const std::filesystem::path& path) {
     }
     std::uint64_t tensor_count = 0;
     std::uint64_t kv_count = 0;
-    if (version == 3) {
-        if (!r.u64(tensor_count) || !r.u64(kv_count)) return Result<Tokenizer>::error(r.status());
-    } else {
-        std::uint32_t t32 = 0;
-        std::uint32_t k32 = 0;
-        if (!r.u32(t32) || !r.u32(k32)) return Result<Tokenizer>::error(r.status());
-        tensor_count = t32;
-        kv_count = k32;
-    }
+    // Both GGUF v2 and v3 store tensor_count and metadata_kv_count as u64
+    // (v3 differs only in allowing big-endian files, which we reject above).
+    if (!r.u64(tensor_count) || !r.u64(kv_count)) return Result<Tokenizer>::error(r.status());
     (void)tensor_count;  // Tensor table/payloads are never read.
 
     Vocab vocab;
@@ -744,6 +743,7 @@ Result<std::vector<token_id>> Tokenizer::encode(std::string_view text,
         const std::vector<CpItem> items = decode_all(chunk);
         const auto segs = pretokenize_items(items);
         for (const auto& [bi, ei] : segs) {
+            if (bi >= ei) continue;  // defensive: pretokenizer never emits empty segments
             const std::size_t byte_begin = items[bi].begin;
             const std::size_t byte_end = items[ei - 1].begin + items[ei - 1].len;
             // Initial symbols: one byte-alphabet symbol per raw byte.
@@ -802,7 +802,7 @@ Result<std::vector<token_id>> Tokenizer::encode(std::string_view text,
     while (pos < text.size()) {
         bool matched = false;
         for (const auto& [sp_str, sp_id] : specials_) {
-            if (sp_str.size() <= text.size() - pos &&
+            if (!sp_str.empty() && sp_str.size() <= text.size() - pos &&
                 text.compare(pos, sp_str.size(), sp_str) == 0) {
                 if (const Status st = encode_chunk(text.substr(chunk_begin, pos - chunk_begin));
                     !st.is_ok()) {

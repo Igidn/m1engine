@@ -83,7 +83,8 @@ class Tokenizer {
 public:
     Tokenizer() = default;
 
-    // Validates `vocab` (non-empty tokens; scores/token_types empty or
+    // Validates `vocab` (non-empty token list and no empty token strings;
+    // scores/token_types empty or
     // token-sized; every merge is exactly "left right" with exactly one
     // U+0020 separator and non-empty sides -- byte-alphabet symbols never
     // contain a literal space, so exactly-one-space is correct; no
@@ -97,8 +98,8 @@ public:
     [[nodiscard]] static Result<Tokenizer> load(const Manifest& manifest);
 
     // Parses GGUF metadata only (header + metadata KV table; tensor
-    // payloads are never read). Supports GGUF versions 2 (u32 counts) and
-    // 3 (u64 counts), little-endian only. Missing file is NotFound; bad
+    // payloads are never read). Supports GGUF versions 2 and 3 (both store
+    // tensor_count/metadata_kv_count as u64), little-endian only. Missing file is NotFound; bad
     // magic/version/truncation/oversized strings are InvalidArgument;
     // a big-endian (reversed-magic) file is Unsupported.
     [[nodiscard]] static Result<Tokenizer> load_gguf(const std::filesystem::path& path);
