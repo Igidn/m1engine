@@ -108,6 +108,11 @@ Fixture build_fixture(Mutation mutation) {
         {"blk.0.attn_q.weight", "Resident", "Q8_0", {64, 32}, "core_resident.bin", 2176, 0, 0, 0x22},
         {"blk.40.nextn.eh_proj.weight", "Mtp", "Q4_K", {32, 32}, "core_resident.bin", 576, 40, 0, 0x33},
         {"blk.0.rope_freqs.weight", "Rope", "F32", {16}, "core_resident.bin", 64, 0, 0, 0x44},
+        // >2 MiB resident tensor: forces the 1 MiB pager chunk loop to
+        // iterate more than once and exercises per-tag byte aggregation
+        // across chunks (production tensors are this size and larger).
+        {"blk.0.big_proj.weight", "Resident", "F32", {600000}, "core_resident.bin", 2400000, 0, 0,
+         0x77},
         // Odd size, and the last whole tensor: it ends exactly at the end
         // of core_resident.bin, exercising the rounded-read EOF fallback.
         {"mystery.weight", "Other", "BF16", {37}, "core_resident.bin", 74, std::nullopt, 0, 0x55},
@@ -117,7 +122,7 @@ Fixture build_fixture(Mutation mutation) {
     } else if (mutation == Mutation::ZeroBytes) {
         core[1].bytes = 0;
     } else if (mutation == Mutation::UnknownFile) {
-        core[4].file = "bogus.bin";
+        core[5].file = "bogus.bin";
     }
 
     std::uint64_t cursor = 0;
@@ -306,9 +311,12 @@ std::filesystem::path make_bundle(const std::filesystem::path& root, const std::
     return dir;
 }
 
-Result<std::unique_ptr<Arena>> make_arena(MetalContext& context) {
+Result<std::unique_ptr<Arena>> make_arena(MetalContext& context,
+                                          std::uint64_t total_bytes = 16ull << 20) {
     ArenaConfig config{};
-    config.total_bytes = 4ull << 20;  // Backbone ~1.15 MiB, Mtp ~368 KiB scaled
+    // Default 16 MiB: proportional Backbone share (~28%) is ~4.5 MiB,
+    // which fits the fixture's >2 MiB tensor plus the small tensors.
+    config.total_bytes = total_bytes;
     return Arena::create(context, config);
 }
 
@@ -367,7 +375,7 @@ int main() {
             CHECK(bound.has_value());
             if (bound) {
                 WeightTable& table = *bound;
-                CHECK(table.views().size() == 12);
+                CHECK(table.views().size() == 13);
 
                 const TensorView* norm = table.find("blk.0.hc_attn_norm.weight");
                 CHECK(norm != nullptr && norm->resident());
@@ -387,6 +395,14 @@ int main() {
                 CHECK(rope != nullptr && rope->resident());
                 CHECK(rope != nullptr && rope->region == RegionKind::Backbone);
                 CHECK(view_matches_payload(rope, fx));
+
+                // Multi-chunk pager tensor (>2 MiB): memcmp against the
+                // on-disk payload like every other bound tensor.
+                const TensorView* big = table.find("blk.0.big_proj.weight");
+                CHECK(big != nullptr && big->resident());
+                CHECK(big != nullptr && big->data.size() == 2400000);
+                CHECK(big != nullptr && big->region == RegionKind::Backbone);
+                CHECK(view_matches_payload(big, fx));
 
                 // Last tensor, odd size, ending exactly at EOF.
                 const TensorView* mystery = table.find("mystery.weight");
@@ -412,10 +428,10 @@ int main() {
 
                 // Stats.
                 const WeightTableStats stats = table.stats();
-                CHECK(stats.tensors_total == 12);
-                CHECK(stats.bound_count == 5);
+                CHECK(stats.tensors_total == 13);
+                CHECK(stats.bound_count == 6);
                 CHECK(stats.unbound_count == 7);
-                CHECK(stats.bound_bytes_backbone == 128 + 2176 + 64 + 74);
+                CHECK(stats.bound_bytes_backbone == 128 + 2176 + 64 + 2400000 + 74);
                 CHECK(stats.bound_bytes_mtp == 576);
                 CHECK(stats.expert_logical_bytes == 9888 + 17712);
 
@@ -472,6 +488,16 @@ int main() {
                 CHECK(!non_expert && non_expert.status().code == StatusCode::InvalidArgument);
                 auto no_tensor = table.expert_slice("no_such_tensor.weight", 0);
                 CHECK(!no_tensor && no_tensor.status().code == StatusCode::NotFound);
+                // View-based overload rejects an Expert tensor recorded in
+                // the wrong file (offsets are defined in experts_4k.bin).
+                if (gate != nullptr && gate->desc != nullptr) {
+                    TensorDesc wrong_file = *gate->desc;
+                    wrong_file.file = "core_resident.bin";
+                    TensorView wrong_view;
+                    wrong_view.desc = &wrong_file;
+                    auto wrong = table.expert_slice(wrong_view, 0);
+                    CHECK(!wrong && wrong.status().code == StatusCode::InvalidArgument);
+                }
 
                 // Determinism: a second bind into a second arena yields
                 // byte-identical resident views.
@@ -498,26 +524,33 @@ int main() {
         }
     }
 
-    // --- Corrupted fixtures: validation-class failures -----------------------
+    // --- Corrupted fixtures ---------------------------------------------------
+    // Comment on unreachable binder guards: duplicate tensor names, tensor
+    // extents past the declared file size, and unknown bundle basenames
+    // cannot be exercised through bind_weights, because Manifest::load
+    // already rejects all three. The binder re-checks them as
+    // defense-in-depth only; the unknown-basename case below is therefore
+    // asserted as a loader rejection and is not binder coverage.
+    //
+    // Binder rejections that ARE reachable: the manifest loads, then
+    // bind_weights itself must reject with the asserted code and leave a
+    // fresh arena untouched.
     const auto expect_bind_rejected = [&](const char* name, Mutation mutation,
                                           StatusCode expected) {
         const Fixture fx = build_fixture(mutation);
         const auto dir = make_bundle(root, name, fx);
+        auto loaded = Manifest::load(dir);
+        CHECK(loaded.has_value());  // rejection must come from the binder
+        if (!loaded) {
+            std::printf("FAIL: %s was rejected at load, expected bind rejection (%s)\n", name,
+                        loaded.status().message.data());
+            ++failures;
+            return;
+        }
         auto arena_created = make_arena(*context);
         CHECK(arena_created.has_value());
         auto arena = std::move(*arena_created);
         CHECK(arena->used() == 0);
-        auto loaded = Manifest::load(dir);
-        if (!loaded) {
-            // The loader rejects some corruptions (e.g. an unknown bundle
-            // basename) before binding is reached; the binder carries the
-            // same guard as defense-in-depth. Either way the arena must be
-            // untouched.
-            std::printf("PASS: %s rejected at load (%s)\n", name,
-                        loaded.status().message.data());
-            CHECK(arena->used() == 0);
-            return;
-        }
         auto bound = bind_weights(*loaded, *arena, *pager);
         CHECK(!bound);
         CHECK(bound.status().code == expected);
@@ -527,7 +560,82 @@ int main() {
     };
     expect_bind_rejected("bad_shape", Mutation::BadShape, StatusCode::InvalidArgument);
     expect_bind_rejected("zero_bytes", Mutation::ZeroBytes, StatusCode::InvalidArgument);
-    expect_bind_rejected("unknown_file", Mutation::UnknownFile, StatusCode::InvalidArgument);
+
+    // Loader guard (not binder coverage): an unknown bundle basename is
+    // rejected by Manifest::load itself.
+    {
+        const Fixture fx = build_fixture(Mutation::UnknownFile);
+        const auto dir = make_bundle(root, "unknown_file", fx);
+        auto loaded = Manifest::load(dir);
+        CHECK(!loaded && loaded.status().code == StatusCode::InvalidArgument);
+        std::printf("PASS: unknown_file rejected at load (loader guard)\n");
+    }
+
+    // Missing physical bundle file: the manifest loads (the loader never
+    // opens the binaries), then bind_weights must fail on the open path
+    // before any carve, leaving the arena untouched.
+    {
+        const Fixture fx = build_fixture(Mutation::None);
+        const auto dir = make_bundle(root, "missing_bin", fx);
+        auto loaded = Manifest::load(dir);
+        CHECK(loaded.has_value());
+        std::error_code rm_ec;
+        std::filesystem::remove(dir / "core_resident.bin", rm_ec);
+        CHECK(!rm_ec);
+        auto arena_created = make_arena(*context);
+        CHECK(arena_created.has_value());
+        auto arena = std::move(*arena_created);
+        auto bound = bind_weights(*loaded, *arena, *pager);
+        CHECK(!bound);
+        CHECK(bound.status().code == StatusCode::NotFound);  // pager.open failure
+        CHECK(arena->used() == 0);
+        std::printf("PASS: missing core_resident.bin rejected at bind open (%s)\n",
+                    bound.status().message.data());
+    }
+
+    // Truncated physical bundle file: manifest declares far more bytes
+    // than the file holds. All carves complete before any read (documented
+    // phase order), so the bind fails with IoError on the short pager
+    // read and the arena is left fully carved -- callers discard it.
+    {
+        const Fixture fx = build_fixture(Mutation::None);
+        const auto dir = make_bundle(root, "truncated_bin", fx);
+        auto loaded = Manifest::load(dir);
+        CHECK(loaded.has_value());
+        std::error_code rs_ec;
+        std::filesystem::resize_file(dir / "core_resident.bin", 100, rs_ec);
+        CHECK(!rs_ec);
+        auto arena_created = make_arena(*context);
+        CHECK(arena_created.has_value());
+        auto arena = std::move(*arena_created);
+        auto bound = bind_weights(*loaded, *arena, *pager);
+        CHECK(!bound);
+        CHECK(bound.status().code == StatusCode::IoError);
+        // Every bound tensor was carved before the first read:
+        // Backbone 4096*4 + align_up(2400000), Mtp 4096.
+        CHECK(arena->used() == 4096 * 4 + align_up(2400000) + 4096);
+        std::printf("PASS: truncated core_resident.bin rejected at bind read (%s)\n",
+                    bound.status().message.data());
+    }
+
+    // Capacity: a fresh arena whose total reserved Backbone capacity is
+    // below the fixture's summed carve sizes fails the pre-check with
+    // OutOfMemory before any carve.
+    {
+        const Fixture fx = build_fixture(Mutation::None);
+        const auto dir = make_bundle(root, "capacity", fx);
+        auto loaded = Manifest::load(dir);
+        CHECK(loaded.has_value());
+        auto arena_created = make_arena(*context, 4ull << 20);  // Backbone ~1.1 MiB
+        CHECK(arena_created.has_value());
+        auto arena = std::move(*arena_created);
+        auto bound = bind_weights(*loaded, *arena, *pager);
+        CHECK(!bound);
+        CHECK(bound.status().code == StatusCode::OutOfMemory);
+        CHECK(arena->used() == 0);
+        std::printf("PASS: undersized arena rejected at bind capacity pre-check (%s)\n",
+                    bound.status().message.data());
+    }
 
     std::filesystem::remove_all(root, ec);
     if (failures == 0) {

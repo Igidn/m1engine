@@ -136,11 +136,13 @@ public:
     //
     // Errors: NotFound when the tensor or the expert index entry is
     // absent; InvalidArgument when the tensor is not a stacked Expert
-    // tensor, when `expert` is at or past the stacked expert count, when
-    // the tensor's slice offset is not a slice boundary in the resolved
-    // record, or when its slice length disagrees with that record. The
-    // returned quant is the resolved slice's own quant (gate, up and down
-    // routinely differ). Allocation-free.
+    // tensor, when the tensor is not in experts_4k.bin (the returned
+    // `file_offset` is defined in that file; stacked expert tensors
+    // always live there), when `expert` is at or past the stacked expert
+    // count, when the tensor's slice offset is not a slice boundary in
+    // the resolved record, or when its slice length disagrees with that
+    // record. The returned quant is the resolved slice's own quant
+    // (gate, up and down routinely differ). Allocation-free.
     [[nodiscard]] Result<ExpertSliceView> expert_slice(std::string_view tensor_name,
                                                        expert_id expert) const;
 
@@ -166,10 +168,13 @@ private:
 //
 // Validation runs before any arena carve or file read and fails fast with
 // the arena untouched:
-//   * every tensor: bytes > 0, 1..4 dims, every present dim > 0, element
-//     count computed without overflow, file offset + bytes within the
-//     manifest-declared file size, known bundle basename, and no duplicate
-//     tensor names (the loader already rejects duplicates; guarded again);
+//   * every tensor: bytes > 0, size that does not overflow 4 KiB rounding
+//     (checked align_up; a wrapped carve size would be misleading), 1..4
+//     dims, every present dim > 0, element count computed without
+//     overflow, file offset + bytes within the manifest-declared file
+//     size, known bundle basename (only the four files a manifest can
+//     declare), and no duplicate tensor names (the loader already rejects
+//     duplicates; guarded again);
 //   * shape/quant consistency where `quant_name` is a known GGUF name: the
 //     expected payload is ceil(elems / block_elems) * block_bytes for block
 //     quants and elems * bytes_per_elem for F32/F16/BF16-style quants
@@ -179,10 +184,16 @@ private:
 //     and the expectation is compared against slice_bytes. An unknown
 //     `quant_name` skips size validation but the tensor still binds;
 //   * a cheap capacity pre-check: the summed 4 KiB-rounded carve sizes per
-//     region must fit that region's reserved capacity at all.
+//     region must fit that region's total reserved() capacity. That is an
+//     exact guarantee only against a fresh arena (nothing carved yet); an
+//     arena already carrying carves can still pass this pre-check and
+//     then fail mid-bind, which follows the partial-carve discard
+//     semantics below.
 //
 // All of the above report InvalidArgument except the capacity pre-check,
 // which reports OutOfMemory. A zero-byte tensor is InvalidArgument.
+// Allocation failure inside bind_weights reports OutOfMemory; no
+// exception escapes this API.
 //
 // Loading: each bound tensor is carved with
 // arena.allocate(region, align_up(bytes, 4096), 4096), giving a 4 KiB
@@ -193,10 +204,11 @@ private:
 // tensor whose offset is unaligned, or whose rounded read would run past
 // the end of its file -- the last tensor in a file ending exactly at EOF
 // is the common case -- falls back to plain pread into the arena span.
-// Per-operation pager failures and short reads abort the bind with
-// IoError; each completed read is checked to have delivered at least the
-// tensor's bytes. Opening a bound tensor's bundle file fails before the
-// first carve, so that error also leaves the arena untouched.
+// A pager submit failure propagates its own status; per-operation pager
+// failures and short reads abort the bind with IoError; each completed
+// read is checked to have delivered at least the tensor's bytes. Opening
+// a bound tensor's bundle file fails before the first carve, so that
+// error also leaves the arena untouched.
 //
 // A failure after carving has begun (mid-bind OutOfMemory from the arena,
 // or an IoError while loading) leaves the arena partially carved: the

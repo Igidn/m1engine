@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -23,6 +24,16 @@ constexpr std::uint32_t kPagerChunkBytes = 1u << 20;  // multiple of kPage
 
 [[nodiscard]] std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment) noexcept {
     return (value + (alignment - 1)) & ~(alignment - 1);
+}
+
+// align_up that reports overflow instead of wrapping (a wrapped-to-zero
+// carve size would fail later with a misleading error).
+[[nodiscard]] std::optional<std::uint64_t> checked_align_up(
+    std::uint64_t value, std::uint64_t alignment) noexcept {
+    if (value > std::numeric_limits<std::uint64_t>::max() - (alignment - 1)) {
+        return std::nullopt;
+    }
+    return align_up(value, alignment);
 }
 
 [[nodiscard]] bool checked_mul(std::uint64_t a, std::uint64_t b, std::uint64_t& out) noexcept {
@@ -98,7 +109,8 @@ constexpr std::array<QuantBlockInfo, 36> kQuantBlocks{{
 // Expected payload bytes for `elems` elements, or nullopt on overflow.
 [[nodiscard]] std::optional<std::uint64_t> expected_bytes(std::uint64_t elems,
                                                           const QuantBlockInfo& info) noexcept {
-    const std::uint64_t blocks = (elems + info.block_elems - 1) / info.block_elems;
+    const std::uint64_t blocks =
+        elems / info.block_elems + (elems % info.block_elems != 0 ? 1 : 0);
     std::uint64_t out = 0;
     if (!checked_mul(blocks, info.block_bytes, out)) {
         return std::nullopt;
@@ -122,9 +134,8 @@ constexpr std::array<QuantBlockInfo, 36> kQuantBlocks{{
     if (basename == "engram_ple.bin") {
         return &paths.ple;
     }
-    if (basename == "kv_nvme.swap") {
-        return &paths.kv_swap;
-    }
+    // No kv_nvme.swap entry: the manifest declares only the four bundle
+    // files above, and kv swap is not a weight file.
     return nullptr;
 }
 
@@ -147,6 +158,10 @@ constexpr std::array<QuantBlockInfo, 36> kQuantBlocks{{
     }
     if (desc.n_dims == 0 || desc.n_dims > 4) {
         return Status::error(StatusCode::InvalidArgument, "tensor rank out of range");
+    }
+    if (!checked_align_up(desc.bytes, kPage).has_value()) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "tensor size overflows page alignment");
     }
     if (bundle_path_for(manifest, desc.file) == nullptr) {
         return Status::error(StatusCode::InvalidArgument, "tensor file basename is unknown");
@@ -264,6 +279,12 @@ Result<ExpertSliceView> WeightTable::expert_slice(const TensorView& view,
         return ResultType::error(StatusCode::InvalidArgument,
                                  "tensor is not a stacked expert tensor");
     }
+    if (desc->file != "experts_4k.bin") {
+        // Stacked expert tensors always live in experts_4k.bin; the
+        // returned file_offset is defined in that file.
+        return ResultType::error(StatusCode::InvalidArgument,
+                                 "stacked expert tensor is not in experts_4k.bin");
+    }
     if (manifest_ == nullptr) {
         return ResultType::error(StatusCode::Internal, "weight table has no manifest");
     }
@@ -343,194 +364,206 @@ WeightTableStats WeightTable::stats() const {
 
 Result<WeightTable> bind_weights(const Manifest& manifest, Arena& arena, Pager& pager) {
     using ResultType = Result<WeightTable>;
-
-    // ---- Phase 1: validation. No carves, no reads; arena untouched. ----
-    std::unordered_set<std::string_view> seen;
-    seen.reserve(manifest.tensors().size() * 2);
-    std::uint64_t backbone_carve = 0;
-    std::uint64_t mtp_carve = 0;
-    for (const TensorDesc& desc : manifest.tensors()) {
-        if (!seen.insert(desc.name).second) {
-            return ResultType::error(StatusCode::InvalidArgument,
-                                     "duplicate tensor name in manifest");
-        }
-        const Status valid = validate_tensor(manifest, desc);
-        if (!valid) {
-            return ResultType::error(valid);
-        }
-        const std::optional<RegionKind> region = bind_region_for(desc);
-        if (region.has_value()) {
-            const std::uint64_t padded = align_up(desc.bytes, kPage);
-            std::uint64_t& total = (*region == RegionKind::Mtp) ? mtp_carve : backbone_carve;
-            if (!checked_add(total, padded, total)) {
-                return ResultType::error(StatusCode::OutOfMemory,
-                                         "bound tensors overflow arena region accounting");
+    try {
+        // ---- Phase 1: validation. No carves, no reads; arena untouched. ----
+        std::unordered_set<std::string_view> seen;
+        seen.reserve(manifest.tensors().size() * 2);
+        std::uint64_t backbone_carve = 0;
+        std::uint64_t mtp_carve = 0;
+        for (const TensorDesc& desc : manifest.tensors()) {
+            if (!seen.insert(desc.name).second) {
+                return ResultType::error(StatusCode::InvalidArgument,
+                                         "duplicate tensor name in manifest");
             }
-        }
-    }
-    if (backbone_carve > arena.reserved(RegionKind::Backbone) ||
-        mtp_carve > arena.reserved(RegionKind::Mtp)) {
-        return ResultType::error(StatusCode::OutOfMemory,
-                                 "bound tensors exceed arena region capacity");
-    }
-
-    WeightTable table;
-    table.manifest_ = &manifest;
-    table.views_.reserve(manifest.tensors().size());
-    table.index_.reserve(manifest.tensors().size() * 2);
-    for (const TensorDesc& desc : manifest.tensors()) {
-        TensorView view;
-        view.desc = &desc;
-        table.index_.emplace(desc.name, table.views_.size());
-        table.views_.push_back(view);
-    }
-
-    // ---- Phase 2: open every bound tensor's file before the first carve.
-    struct OpenFile {
-        std::string_view basename;
-        File file;
-    };
-    std::vector<OpenFile> open_files;
-    const auto fd_for = [&](std::string_view basename) noexcept -> int {
-        for (const OpenFile& open : open_files) {
-            if (open.basename == basename) {
-                return open.file.fd();
+            const Status valid = validate_tensor(manifest, desc);
+            if (!valid) {
+                return ResultType::error(valid);
             }
-        }
-        return -1;
-    };
-    for (const TensorDesc& desc : manifest.tensors()) {
-        if (!bind_region_for(desc).has_value() || fd_for(desc.file) >= 0) {
-            continue;
-        }
-        const std::filesystem::path* path = bundle_path_for(manifest, desc.file);
-        if (path == nullptr) {
-            return ResultType::error(StatusCode::InvalidArgument,
-                                     "tensor file basename is unknown");
-        }
-        auto opened = pager.open(path->string());
-        if (!opened) {
-            return ResultType::error(opened.status());
-        }
-        open_files.push_back(OpenFile{desc.file, std::move(*opened)});
-    }
-
-    // ---- Phase 3: carve. From here a failure may leave the arena
-    // partially carved; the caller discards the arena (see header). ----
-    struct PendingRead {
-        std::size_t view_index = 0;
-        std::uint64_t file_offset = 0;
-        std::uint64_t bytes = 0;       // tensor payload bytes
-        std::uint64_t rounded = 0;     // align_up(bytes, kPage)
-        std::byte* carve_data = nullptr;
-        int fd = -1;
-        bool via_pager = false;
-    };
-    std::vector<PendingRead> pending;
-    pending.reserve(table.views_.size());
-    for (std::size_t i = 0; i < table.views_.size(); ++i) {
-        TensorView& view = table.views_[i];
-        const TensorDesc& desc = *view.desc;
-        const std::optional<RegionKind> region = bind_region_for(desc);
-        if (!region.has_value()) {
-            continue;
-        }
-        const std::uint64_t rounded = align_up(desc.bytes, kPage);
-        auto carved = arena.allocate(*region, rounded, kPage);
-        if (!carved) {
-            return ResultType::error(carved.status());
-        }
-        view.region = region;
-        view.data = carved->bytes.subspan(0, static_cast<std::size_t>(desc.bytes));
-
-        PendingRead read;
-        read.view_index = i;
-        read.file_offset = desc.file_offset;
-        read.bytes = desc.bytes;
-        read.rounded = rounded;
-        read.carve_data = carved->bytes.data();
-        read.fd = fd_for(desc.file);
-        const std::uint64_t remaining = manifest.file_size(desc.file) - desc.file_offset;
-        read.via_pager = desc.file_offset % kPage == 0 && rounded <= remaining &&
-                         rounded <= std::numeric_limits<std::uint32_t>::max();
-        pending.push_back(read);
-    }
-
-    // ---- Phase 4a: pager reads (1 MiB chunks; tag = tensor index). ----
-    std::vector<ReadOp> ops;
-    for (const PendingRead& read : pending) {
-        if (!read.via_pager) {
-            continue;
-        }
-        for (std::uint64_t done = 0; done < read.rounded;) {
-            const std::uint64_t chunk =
-                std::min<std::uint64_t>(kPagerChunkBytes, read.rounded - done);
-            ReadOp op;
-            op.fd = read.fd;
-            op.offset = read.file_offset + done;
-            op.bytes = static_cast<std::uint32_t>(chunk);
-            op.dst = read.carve_data + done;
-            op.tag = read.view_index;
-            ops.push_back(op);
-            done += chunk;
-        }
-    }
-    if (!ops.empty()) {
-        const Status submitted = pager.submit(ops);
-        if (!submitted) {
-            return ResultType::error(StatusCode::IoError,
-                                     "pager submit failed during weight binding");
-        }
-        std::vector<std::uint64_t> delivered(table.views_.size(), 0);
-        std::size_t completed = 0;
-        std::array<ReadResult, 16> buffer{};
-        while (completed < ops.size()) {
-            auto waited = pager.wait(buffer, 1000);
-            if (!waited) {
-                return ResultType::error(waited.status());
-            }
-            const std::span<ReadResult> results = *waited;
-            if (results.empty()) {
-                continue;  // timeout with work outstanding: keep waiting
-            }
-            for (const ReadResult& result : results) {
-                ++completed;
-                if (!result.status) {
-                    return ResultType::error(StatusCode::IoError,
-                                             "pager read failed during weight binding");
+            const std::optional<RegionKind> region = bind_region_for(desc);
+            if (region.has_value()) {
+                const std::optional<std::uint64_t> padded = checked_align_up(desc.bytes, kPage);
+                if (!padded.has_value()) {
+                    return ResultType::error(StatusCode::InvalidArgument,
+                                             "tensor size overflows page alignment");
                 }
-                if (result.tag >= delivered.size()) {
-                    return ResultType::error(StatusCode::Internal,
-                                             "pager returned an unknown tag during weight binding");
+                std::uint64_t& total = (*region == RegionKind::Mtp) ? mtp_carve : backbone_carve;
+                if (!checked_add(total, *padded, total)) {
+                    return ResultType::error(StatusCode::OutOfMemory,
+                                             "bound tensors overflow arena region accounting");
                 }
-                delivered[static_cast<std::size_t>(result.tag)] += result.bytes;
             }
         }
+        if (backbone_carve > arena.reserved(RegionKind::Backbone) ||
+            mtp_carve > arena.reserved(RegionKind::Mtp)) {
+            return ResultType::error(StatusCode::OutOfMemory,
+                                     "bound tensors exceed arena region capacity");
+        }
+
+        WeightTable table;
+        table.manifest_ = &manifest;
+        table.views_.reserve(manifest.tensors().size());
+        table.index_.reserve(manifest.tensors().size() * 2);
+        for (const TensorDesc& desc : manifest.tensors()) {
+            TensorView view;
+            view.desc = &desc;
+            table.index_.emplace(desc.name, table.views_.size());
+            table.views_.push_back(view);
+        }
+
+        // ---- Phase 2: open every bound tensor's file before the first carve.
+        struct OpenFile {
+            std::string_view basename;
+            File file;
+        };
+        std::vector<OpenFile> open_files;
+        const auto fd_for = [&](std::string_view basename) noexcept -> int {
+            for (const OpenFile& open : open_files) {
+                if (open.basename == basename) {
+                    return open.file.fd();
+                }
+            }
+            return -1;
+        };
+        for (const TensorDesc& desc : manifest.tensors()) {
+            if (!bind_region_for(desc).has_value() || fd_for(desc.file) >= 0) {
+                continue;
+            }
+            const std::filesystem::path* path = bundle_path_for(manifest, desc.file);
+            if (path == nullptr) {
+                return ResultType::error(StatusCode::InvalidArgument,
+                                         "tensor file basename is unknown");
+            }
+            auto opened = pager.open(path->string());
+            if (!opened) {
+                return ResultType::error(opened.status());
+            }
+            open_files.push_back(OpenFile{desc.file, std::move(*opened)});
+        }
+
+        // ---- Phase 3: carve. From here a failure may leave the arena
+        // partially carved; the caller discards the arena (see header). ----
+        struct PendingRead {
+            std::size_t view_index = 0;
+            std::uint64_t file_offset = 0;
+            std::uint64_t bytes = 0;       // tensor payload bytes
+            std::uint64_t rounded = 0;     // align_up(bytes, kPage)
+            std::byte* carve_data = nullptr;
+            int fd = -1;
+            bool via_pager = false;
+        };
+        std::vector<PendingRead> pending;
+        pending.reserve(table.views_.size());
+        for (std::size_t i = 0; i < table.views_.size(); ++i) {
+            TensorView& view = table.views_[i];
+            const TensorDesc& desc = *view.desc;
+            const std::optional<RegionKind> region = bind_region_for(desc);
+            if (!region.has_value()) {
+                continue;
+            }
+            const std::optional<std::uint64_t> rounded_opt =
+                checked_align_up(desc.bytes, kPage);
+            if (!rounded_opt.has_value()) {
+                return ResultType::error(StatusCode::InvalidArgument,
+                                         "tensor size overflows page alignment");
+            }
+            const std::uint64_t rounded = *rounded_opt;
+            auto carved = arena.allocate(*region, rounded, kPage);
+            if (!carved) {
+                return ResultType::error(carved.status());
+            }
+            view.region = region;
+            view.data = carved->bytes.subspan(0, static_cast<std::size_t>(desc.bytes));
+
+            PendingRead read;
+            read.view_index = i;
+            read.file_offset = desc.file_offset;
+            read.bytes = desc.bytes;
+            read.rounded = rounded;
+            read.carve_data = carved->bytes.data();
+            read.fd = fd_for(desc.file);
+            const std::uint64_t remaining = manifest.file_size(desc.file) - desc.file_offset;
+            read.via_pager = desc.file_offset % kPage == 0 && rounded <= remaining &&
+                             rounded <= std::numeric_limits<std::uint32_t>::max();
+            pending.push_back(read);
+        }
+
+        // ---- Phase 4a: pager reads (1 MiB chunks; tag = tensor index). ----
+        std::vector<ReadOp> ops;
         for (const PendingRead& read : pending) {
             if (!read.via_pager) {
                 continue;
             }
-            if (delivered[read.view_index] < read.bytes) {
-                return ResultType::error(StatusCode::IoError,
-                                         "short pager read during weight binding");
+            for (std::uint64_t done = 0; done < read.rounded;) {
+                const std::uint64_t chunk =
+                    std::min<std::uint64_t>(kPagerChunkBytes, read.rounded - done);
+                ReadOp op;
+                op.fd = read.fd;
+                op.offset = read.file_offset + done;
+                op.bytes = static_cast<std::uint32_t>(chunk);
+                op.dst = read.carve_data + done;
+                op.tag = read.view_index;
+                ops.push_back(op);
+                done += chunk;
             }
         }
-    }
-
-    // ---- Phase 4b: pread fallback for the remaining tensors. ----
-    for (const PendingRead& read : pending) {
-        if (read.via_pager) {
-            continue;
+        if (!ops.empty()) {
+            const Status submitted = pager.submit(ops);
+            if (!submitted) {
+                return ResultType::error(submitted);
+            }
+            std::vector<std::uint64_t> delivered(table.views_.size(), 0);
+            std::size_t completed = 0;
+            std::array<ReadResult, 16> buffer{};
+            while (completed < ops.size()) {
+                auto waited = pager.wait(buffer, 1000);
+                if (!waited) {
+                    return ResultType::error(waited.status());
+                }
+                const std::span<ReadResult> results = *waited;
+                if (results.empty()) {
+                    continue;  // timeout with work outstanding: keep waiting
+                }
+                for (const ReadResult& result : results) {
+                    ++completed;
+                    if (!result.status) {
+                        return ResultType::error(StatusCode::IoError,
+                                                 "pager read failed during weight binding");
+                    }
+                    if (result.tag >= delivered.size()) {
+                        return ResultType::error(StatusCode::Internal,
+                                                 "pager returned an unknown tag during weight binding");
+                    }
+                    delivered[static_cast<std::size_t>(result.tag)] += result.bytes;
+                }
+            }
+            for (const PendingRead& read : pending) {
+                if (!read.via_pager) {
+                    continue;
+                }
+                if (delivered[read.view_index] < read.bytes) {
+                    return ResultType::error(StatusCode::IoError,
+                                             "short pager read during weight binding");
+                }
+            }
         }
-        const Status read_status = read_with_pread(
-            read.fd, read.file_offset,
-            std::span<std::byte>(read.carve_data, static_cast<std::size_t>(read.bytes)));
-        if (!read_status) {
-            return ResultType::error(read_status);
-        }
-    }
 
-    return ResultType::ok(std::move(table));
+        // ---- Phase 4b: pread fallback for the remaining tensors. ----
+        for (const PendingRead& read : pending) {
+            if (read.via_pager) {
+                continue;
+            }
+            const Status read_status = read_with_pread(
+                read.fd, read.file_offset,
+                std::span<std::byte>(read.carve_data, static_cast<std::size_t>(read.bytes)));
+            if (!read_status) {
+                return ResultType::error(read_status);
+            }
+        }
+
+        return ResultType::ok(std::move(table));
+    } catch (const std::bad_alloc&) {
+        return ResultType::error(StatusCode::OutOfMemory, "out of memory");
+    }
 }
 
 }  // namespace m1engine
