@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <utility>
@@ -436,6 +437,85 @@ int main() {
             CHECK(wsection, empty_out);
             CHECK(wsection, empty_out->empty());
             std::printf("PASS: drain idempotence + wait timeout/poll\n");
+        }
+
+        // --- Result-handler demultiplexing -----------------------------------
+        {
+            const char* dsection = "demux";
+            struct Claimed {
+                std::mutex mutex;
+                int claims = 0;
+                std::uint64_t tag = 0;
+            };
+            auto claimed = std::make_shared<Claimed>();
+            CHECK(dsection, (*pager)->register_result_handler({}) == 0);
+            const std::uint64_t handler_id = (*pager)->register_result_handler(
+                [claimed](const ReadResult& r) {
+                    if (r.tag != 4242) {
+                        return false;
+                    }
+                    std::lock_guard lock(claimed->mutex);
+                    ++claimed->claims;
+                    claimed->tag = r.tag;
+                    return true;
+                });
+            CHECK(dsection, handler_id != 0);
+
+            auto buf_x = make_buffer();
+            auto buf_y = make_buffer();
+            CHECK(dsection, buf_x != nullptr && buf_y != nullptr);
+            ReadOp op_x;
+            op_x.fd = file->fd();
+            op_x.offset = 0;
+            op_x.bytes = static_cast<std::uint32_t>(kBlock);
+            op_x.dst = buf_x.get();
+            op_x.tag = 4242;
+            ReadOp op_y = op_x;
+            op_y.offset = kBlock;
+            op_y.dst = buf_y.get();
+            op_y.tag = 4243;
+            const ReadOp batch[2] = {op_x, op_y};
+            CHECK(dsection, (*pager)->submit(batch).is_ok());
+            CHECK(dsection, (*pager)->drain().is_ok());
+            {
+                std::lock_guard lock(claimed->mutex);
+                CHECK(dsection, claimed->claims == 1 && claimed->tag == 4242);
+            }
+            CHECK(dsection, block_matches(buf_x.get(), 0));
+            // The unclaimed result stays deliverable via wait().
+            std::vector<ReadResult> rest;
+            CHECK(dsection, collect(**pager, 1, rest));
+            CHECK(dsection, rest[0].tag == 4243 && rest[0].status.is_ok());
+            CHECK(dsection, block_matches(buf_y.get(), 1));
+
+            // After unregistration the same tag goes to wait() again.
+            (*pager)->unregister_result_handler(handler_id);
+            (*pager)->unregister_result_handler(handler_id);  // unknown id: no-op
+            const ReadOp one[1] = {op_x};
+            CHECK(dsection, (*pager)->submit(one).is_ok());
+            CHECK(dsection, (*pager)->drain().is_ok());
+            std::vector<ReadResult> again;
+            CHECK(dsection, collect(**pager, 1, again));
+            CHECK(dsection, again[0].tag == 4242 && again[0].status.is_ok());
+            {
+                std::lock_guard lock(claimed->mutex);
+                CHECK(dsection, claimed->claims == 1);
+            }
+
+            // A throwing handler is caught and treated as not handling.
+            const std::uint64_t thrower = (*pager)->register_result_handler(
+                [](const ReadResult&) -> bool { throw 7; });
+            CHECK(dsection, thrower != 0);
+            ReadOp op_z = op_x;
+            op_z.tag = 4244;
+            const ReadOp zbatch[1] = {op_z};
+            CHECK(dsection, (*pager)->submit(zbatch).is_ok());
+            CHECK(dsection, (*pager)->drain().is_ok());
+            (*pager)->unregister_result_handler(thrower);
+            std::vector<ReadResult> zres;
+            CHECK(dsection, collect(**pager, 1, zres));
+            CHECK(dsection, zres[0].tag == 4244 && zres[0].status.is_ok());
+            std::printf("PASS: result-handler demultiplexing\n");
         }
     }
     buffers.clear();
