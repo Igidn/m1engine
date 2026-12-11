@@ -286,6 +286,36 @@ struct WrappedBuffer {
     return true;
 }
 
+// True when the two byte ranges overlap at all. Empty ranges (null or
+// zero-length spans) never overlap. The kernel zeroes its output
+// accumulator before reading q, so any q/out overlap would corrupt
+// scoring; callers must reject it before gather/encoding.
+[[nodiscard]] bool spans_overlap(const void* a_ptr, std::size_t a_bytes,
+                                 const void* b_ptr,
+                                 std::size_t b_bytes) noexcept {
+    if (a_ptr == nullptr || b_ptr == nullptr || a_bytes == 0 || b_bytes == 0) {
+        return false;
+    }
+    const auto a_begin = reinterpret_cast<std::uintptr_t>(a_ptr);
+    const auto b_begin = reinterpret_cast<std::uintptr_t>(b_ptr);
+    const auto a_end = a_begin + static_cast<std::uintptr_t>(a_bytes);
+    const auto b_end = b_begin + static_cast<std::uintptr_t>(b_bytes);
+    return a_begin < b_end && b_begin < a_end;
+}
+
+// Decode is exactly one query row. Checked at both decode entry points
+// (and again in execute, which they funnel through) before any
+// gather/encoding, so `out` stays untouched on failure.
+[[nodiscard]] Status validate_decode_single_row(
+    const QSAConfig& config, std::span<const float> q) noexcept {
+    const std::uint64_t row_elems =
+        static_cast<std::uint64_t>(config.q_heads) * config.head_dim;
+    if (row_elems == 0 || q.size() != row_elems) {
+        return invalid("qsa decode requires exactly one query row");
+    }
+    return Status::ok();
+}
+
 // Largest power of two not exceeding min(256, head_dim); head_dim >= 1.
 [[nodiscard]] std::uint32_t threads_per_head(std::uint32_t head_dim) noexcept {
     std::uint32_t limit = std::min<std::uint32_t>(256, head_dim);
@@ -321,9 +351,19 @@ struct WrappedBuffer {
     if (out.size() != q.size()) {
         return invalid("qsa out size does not match q size");
     }
+    // Reject any q/out overlap before gather/encoding: the kernel
+    // zeroes the output accumulator before its token loop reads q, so
+    // aliased spans would silently score against zeros.
+    if (spans_overlap(q.data(), q.size() * sizeof(float), out.data(),
+                      out.size() * sizeof(float))) {
+        return invalid("qsa q and out spans must not overlap");
+    }
     const std::uint64_t num_queries64 = q.size() / row_elems;
     if (num_queries64 > std::numeric_limits<std::uint32_t>::max()) {
         return invalid("qsa query row count overflows");
+    }
+    if (kind == CallKind::Decode && num_queries64 != 1) {
+        return invalid("qsa decode requires exactly one query row");
     }
     const auto num_queries = static_cast<std::uint32_t>(num_queries64);
     const std::uint64_t last_pos64 =
@@ -419,19 +459,11 @@ struct WrappedBuffer {
             data.stats.bytes_copied_in += q_bytes;
         }
         WrappedBuffer out_buffer{};
-        bool out_needs_copyback = false;
-        if (out.data() == q.data()) {
-            // In-place q/out: share one wrapped buffer (the kernel only
-            // writes an element after its last read of that element).
-            out_buffer = q_buffer;
-            out_needs_copyback = q_buffer.copied;
-        } else {
-            if (!wrap_output(device, out.data(), q_bytes, out_buffer)) {
-                return Status::error(StatusCode::OutOfMemory,
-                                     "qsa failed to allocate the out buffer");
-            }
-            out_needs_copyback = out_buffer.copied;
+        if (!wrap_output(device, out.data(), q_bytes, out_buffer)) {
+            return Status::error(StatusCode::OutOfMemory,
+                                 "qsa failed to allocate the out buffer");
         }
+        const bool out_needs_copyback = out_buffer.copied;
         WrappedBuffer k_buffer{};
         if (!wrap_input(device, staged_k.data(), staged_k.size(), k_buffer)) {
             return Status::error(StatusCode::OutOfMemory,
@@ -658,6 +690,9 @@ Result<void> qsa_decode(QSA& qsa, KVStore& store, layer_id layer,
                         const QSAConfig& config,
                         std::span<const std::uint32_t> token_indices,
                         std::uint32_t position) {
+    if (const Status status = validate_decode_single_row(config, q); !status) {
+        return Result<void>(status);
+    }
     const Status status = execute(*qsa.impl_, store, layer, block_table, q, out,
                                   config, token_indices, position, CallKind::Decode);
     return Result<void>(status);
@@ -683,6 +718,9 @@ Result<void> QSA::decode(KVStore& store, layer_id layer,
                          std::span<const float> q, std::span<float> out,
                          std::span<const std::uint32_t> token_indices,
                          std::uint32_t position) {
+    if (const Status status = validate_decode_single_row(config_, q); !status) {
+        return Result<void>(status);
+    }
     return qsa_decode(*this, store, layer, block_table, q, out, config_,
                       token_indices, position);
 }

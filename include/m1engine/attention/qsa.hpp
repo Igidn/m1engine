@@ -86,8 +86,10 @@ class MetalContext;
 // command buffer is encoded when validation or gathering fails):
 //   1. QSAConfig problems                          -> InvalidArgument
 //   2. config/store geometry or mode mismatch    -> InvalidArgument
-//   3. q/out shape problems, token_indices not strictly ascending, a
-//      token index outside the block table or after the last query
+//   3. q/out shape problems, any overlap between the q and out spans
+//      (the kernel zeroes its output accumulator before reading q, so
+//      q and out must not alias), token_indices not strictly ascending,
+//      a token index outside the block table or after the last query
 //      position                                  -> InvalidArgument
 //   4. KVStore::get failures, propagated as-is: unknown or zero
 //      (tombstone) block id -> NotFound; swapped, freed, loading, or
@@ -107,7 +109,9 @@ class MetalContext;
 // single query row at `position`; qsa_prefill is one or more query rows
 // starting at `position0` (row r sits at position0 + r). Both are thin
 // wrappers over the shared qsa_attention core: they differ only in how
-// many query rows the `q` span is validated to hold.
+// many query rows the `q` span is validated to hold (decode requires
+// exactly one row). The q and out spans must not overlap in any of
+// these entry points.
 // ---------------------------------------------------------------------------
 
 struct QSAConfig {
@@ -201,7 +205,10 @@ struct QSAIndex {
 // One attention request. `q` and `out` hold num_queries * q_heads *
 // head_dim floats in row-major (query row, query head, element) order,
 // where num_queries is inferred from q.size(). `position` is the
-// position of the FIRST query row; row r sits at position + r.
+// position of the FIRST query row; row r sits at position + r. The q
+// and out spans must not overlap at all (including out.data() ==
+// q.data()); overlapping spans are InvalidArgument and `out` is left
+// untouched.
 // `block_table` is KVStore::block_table(layer, seq) for the sequence
 // being attended, in token order. `token_indices` lists the block-table
 // positions to attend, strictly ascending; an empty span attends every
@@ -246,6 +253,9 @@ public:
 
     // Config-free entry points using the stored default config; see the
     // free functions for the full contract. `q` folds into QSARequest.
+    // In every entry point the q and out spans must not overlap
+    // (InvalidArgument otherwise); decode additionally requires exactly
+    // one query row in q.
     [[nodiscard]] Result<void> attention(KVStore& store, const QSARequest& request);
     [[nodiscard]] Result<void> decode(KVStore& store, layer_id layer,
                                       std::span<const KVBlockId> block_table,
@@ -286,13 +296,18 @@ private:
 
 // Shared attention core: computes `out` from the request's query rows
 // over the selected block-table tokens (see QSARequest and the error
-// contract above). Synchronous: `out` holds final values on Ok.
+// contract above). The q and out spans must not overlap; any overlap
+// is InvalidArgument with `out` untouched. Synchronous: `out` holds
+// final values on Ok.
 [[nodiscard]] Result<void> qsa_attention(QSA& qsa, KVStore& store,
                                          const QSARequest& request,
                                          const QSAConfig& config);
 
 // Single query row (q/out each q_heads*head_dim floats) at `position`;
-// thin wrapper over qsa_attention with num_queries == 1.
+// thin wrapper over qsa_attention with num_queries == 1. A q span that
+// is not exactly one query row (including a multi-row q) is
+// InvalidArgument with `out` untouched, as is any overlap between the
+// q and out spans.
 [[nodiscard]] Result<void> qsa_decode(QSA& qsa, KVStore& store, layer_id layer,
                                       std::span<const KVBlockId> block_table,
                                       std::span<const float> q, std::span<float> out,
@@ -301,7 +316,9 @@ private:
                                       std::uint32_t position);
 
 // Query chunk: q/out hold rows * q_heads * head_dim floats, row r at
-// position0 + r; thin wrapper over qsa_attention.
+// position0 + r; thin wrapper over qsa_attention. The q and out spans
+// must not overlap; any overlap is InvalidArgument with `out`
+// untouched.
 [[nodiscard]] Result<void> qsa_prefill(QSA& qsa, KVStore& store, layer_id layer,
                                        std::span<const KVBlockId> block_table,
                                        std::span<const float> q,

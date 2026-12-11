@@ -872,6 +872,65 @@ void test_attention_mode(MetalContext& context,
             CHECK(fx.store->swap_in(kLayer, *offset).has_value());
         }
     }
+    {
+        // q/out aliasing is InvalidArgument (the kernel zeroes the
+        // output accumulator before reading q), with the shared buffer
+        // left at the sentinel. Exact aliasing via decode and via
+        // attention, plus a partially-overlapping decode.
+        const std::size_t row_elems = static_cast<std::size_t>(config.q_heads) *
+                                      config.head_dim;
+        std::vector<float> aliased(row_elems, kSentinel);
+        const std::span<const float> alias_q(aliased.data(), row_elems);
+        const std::span<float> alias_out(aliased.data(), row_elems);
+        CHECK(qsa_decode(*qsa, *fx.store, kLayer, table, alias_q, alias_out,
+                         config, good_tokens, 9)
+                  .status()
+                  .code == StatusCode::InvalidArgument);
+        CHECK(all_sentinel(aliased));
+        QSARequest alias_req{};
+        alias_req.layer = kLayer;
+        alias_req.block_table = table;
+        alias_req.q = alias_q;
+        alias_req.out = alias_out;
+        alias_req.token_indices = good_tokens;
+        alias_req.position = 9;
+        CHECK(qsa_attention(*qsa, *fx.store, alias_req, config)
+                  .status()
+                  .code == StatusCode::InvalidArgument);
+        CHECK(all_sentinel(aliased));
+        // Partial overlap: equal sizes, out shifted by one element.
+        std::vector<float> shifted(row_elems + 1, kSentinel);
+        const std::span<const float> shift_q(shifted.data(), row_elems);
+        const std::span<float> shift_out(shifted.data() + 1, row_elems);
+        CHECK(qsa_decode(*qsa, *fx.store, kLayer, table, shift_q, shift_out,
+                         config, good_tokens, 9)
+                  .status()
+                  .code == StatusCode::InvalidArgument);
+        CHECK(all_sentinel(shifted));
+        // Same rejection through the config-free member decode.
+        CHECK(qsa->decode(*fx.store, kLayer, table, alias_q, alias_out,
+                          good_tokens, 9)
+                  .status()
+                  .code == StatusCode::InvalidArgument);
+        CHECK(all_sentinel(aliased));
+    }
+    {
+        // Decode is exactly one query row: a multi-row q is
+        // InvalidArgument with `out` untouched, via both the free
+        // function and the member entry point.
+        const auto multi_q = make_q(2, config, 24);
+        std::vector<float> multi_out(multi_q.size(), kSentinel);
+        CHECK(qsa_decode(*qsa, *fx.store, kLayer, table, multi_q, multi_out,
+                         config, good_tokens, 9)
+                  .status()
+                  .code == StatusCode::InvalidArgument);
+        CHECK(all_sentinel(multi_out));
+        CHECK(qsa->decode(*fx.store, kLayer, table, multi_q, multi_out,
+                          good_tokens, 9)
+                  .status()
+                  .code == StatusCode::InvalidArgument);
+        CHECK(all_sentinel(multi_out));
+    }
     CHECK(all_sentinel(out));
 
     // Empty table + empty selection: Ok with a zero-filled output.
