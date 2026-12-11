@@ -1,0 +1,1 @@
+m1engine_add_test(test_tokenizer SOURCES test_tokenizer.cpp LINK_LIBRARIES m1engine_tokenizer)
