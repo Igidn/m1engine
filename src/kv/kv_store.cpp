@@ -4,8 +4,10 @@
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
 #include <utility>
@@ -183,6 +185,17 @@ std::uint16_t kv_float_to_half(float value) noexcept {
     const std::int32_t half_exp = static_cast<std::int32_t>(exp_field) - 112;  // biased
     if (half_exp >= 31) {
         return static_cast<std::uint16_t>(sign | 0x7C00u);
+    }
+    if (half_exp < -10) {
+        // Below 2^-25 in magnitude: the largest value with this exponent
+        // field is < 2^-25 (half_exp == -11 tops out just under 2^-25),
+        // which is the halfway point between zero and the smallest FP16
+        // subnormal (2^-24), so round-to-nearest-even yields signed zero.
+        // This also keeps the subnormal shift below in uint32 range:
+        // half_exp == -10 gives shift 24, the widest the path ever needs
+        // (there 2^-25 itself is an exact tie and rounds to even zero,
+        // while anything larger rounds up to the smallest subnormal).
+        return static_cast<std::uint16_t>(sign);
     }
 
     if (half_exp <= 0) {
@@ -563,6 +576,9 @@ Status KVStore::swap_out(layer_id layer, KVBlockId id) {
     if (entry.state == BlockState::Swapped) {
         return Status::ok();  // idempotent
     }
+    if (entry.state == BlockState::Loading) {
+        return Status::error(StatusCode::InvalidArgument, "kv block swap_in in flight");
+    }
     if (entry.state != BlockState::Resident) {
         return Status::error(StatusCode::InvalidArgument, "kv block already freed");
     }
@@ -624,72 +640,150 @@ Status KVStore::swap_out(layer_id layer, KVBlockId id) {
 }
 
 Result<KVBlockId> KVStore::swap_in(layer_id layer, std::uint64_t nvme_offset) {
-    std::lock_guard lock(mutex_);
-    if (layer >= config_.qsa_layers || nvme_offset % swap_stride_ != 0 ||
-        nvme_offset >= static_cast<std::uint64_t>(config_.swap_bytes)) {
-        return fail<KVBlockId>(StatusCode::InvalidArgument, "kv swap offset invalid");
+    // Shared outcome slot for the pager dispatcher callback. The handler
+    // (on the pager dispatcher thread) touches ONLY this state -- never
+    // the KV mutex -- so lock ordering stays simple: the swap_in thread
+    // holds staging_mutex_ (then mutex_) without the handler ever
+    // contending for either. `active` guards late callbacks after
+    // unregistration: a dispatcher snapshot may still invoke the handler
+    // after unregister returns, and that call must be a harmless no-op.
+    struct SwapInFlight {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false;
+        bool active = true;
+        std::uint64_t tag = 0;
+        ReadResult result{};
+    };
+    std::shared_ptr<SwapInFlight> flight;
+    try {
+        flight = std::make_shared<SwapInFlight>();
+    } catch (const std::bad_alloc&) {
+        return fail<KVBlockId>(StatusCode::OutOfMemory, "out of memory in kv swap_in");
     }
-    const auto found = swap_by_offset_.find(nvme_offset);
-    if (found == swap_by_offset_.end()) {
-        return fail<KVBlockId>(StatusCode::NotFound, "no kv block at swap offset");
-    }
-    Entry& entry = entries_[found->second];
-    if (entry.layer != layer) {
-        return fail<KVBlockId>(StatusCode::InvalidArgument, "kv block layer mismatch");
-    }
-    const auto id = KVBlockId{static_cast<std::uint32_t>(found->second + 1)};
-    if (entry.state == BlockState::Resident) {
-        return Result<KVBlockId>::ok(id);  // already in: no-op
-    }
-    if (entry.state != BlockState::Swapped) {
-        return fail<KVBlockId>(StatusCode::InvalidArgument, "kv block already freed");
+    flight->tag = next_swap_tag_.fetch_add(1, std::memory_order_relaxed);
+
+    std::uint32_t entry_index = 0;
+    std::int32_t local_slot = -1;
+    std::int32_t global_slot = -1;
+    KVBlockId id{};
+    {
+        std::lock_guard lock(mutex_);
+        if (layer >= config_.qsa_layers || nvme_offset % swap_stride_ != 0 ||
+            nvme_offset >= static_cast<std::uint64_t>(config_.swap_bytes)) {
+            return fail<KVBlockId>(StatusCode::InvalidArgument, "kv swap offset invalid");
+        }
+        const auto found = swap_by_offset_.find(nvme_offset);
+        if (found == swap_by_offset_.end()) {
+            return fail<KVBlockId>(StatusCode::NotFound, "no kv block at swap offset");
+        }
+        Entry& entry = entries_[found->second];
+        if (entry.layer != layer) {
+            return fail<KVBlockId>(StatusCode::InvalidArgument, "kv block layer mismatch");
+        }
+        id = KVBlockId{static_cast<std::uint32_t>(found->second + 1)};
+        if (entry.state == BlockState::Resident) {
+            return Result<KVBlockId>::ok(id);  // already in: no-op
+        }
+        if (entry.state == BlockState::Loading) {
+            return fail<KVBlockId>(StatusCode::InvalidArgument,
+                                   "kv swap_in already in flight for block");
+        }
+        if (entry.state != BlockState::Swapped) {
+            return fail<KVBlockId>(StatusCode::InvalidArgument, "kv block already freed");
+        }
+        // Hot-slot check BEFORE any IO: a failed swap_in due to a full
+        // hot partition submits no read and moves no byte counters.
+        auto& free_list = hot_free_[entry.layer];
+        if (free_list.empty()) {
+            return fail<KVBlockId>(StatusCode::OutOfMemory, "kv hot pool exhausted for layer");
+        }
+        // Reserve the slot and mark Loading under the lock, then drop it
+        // for the read so get()/stats() on other blocks do not stall.
+        local_slot = free_list.back();
+        free_list.pop_back();
+        global_slot =
+            static_cast<std::int32_t>(static_cast<std::uint64_t>(entry.layer) * slots_per_layer_ +
+                                      static_cast<std::uint64_t>(local_slot));
+        entry.state = BlockState::Loading;
+        entry_index = found->second;
     }
 
-    // Read the full swap page through the pager into the aligned staging
-    // buffer (submitted under the store lock; swap_in is scheduler-only).
+    // Serialize staging-buffer use among swap_in calls. No path holds
+    // mutex_ while taking staging_mutex_; the commit below takes
+    // mutex_ while holding staging_mutex_ (documented lock order).
+    std::unique_lock staging_lock(staging_mutex_);
+
+    const auto restore_swapped = [&] {
+        std::lock_guard lock(mutex_);
+        hot_free_[layer].push_back(local_slot);
+        Entry& entry = entries_[entry_index];
+        if (entry.state == BlockState::Loading) {
+            entry.state = BlockState::Swapped;
+        }
+    };
+    const auto deactivate = [&] {
+        std::lock_guard lock(flight->mutex);
+        flight->active = false;
+    };
+
+    const std::uint64_t handler_id = pager_->register_result_handler(
+        [flight](const ReadResult& result) {
+            {
+                std::lock_guard lock(flight->mutex);
+                if (!flight->active || flight->done || result.tag != flight->tag) {
+                    return false;
+                }
+                flight->result = result;
+                flight->done = true;
+            }
+            flight->cv.notify_all();
+            return true;
+        });
+    if (handler_id == 0) {
+        deactivate();
+        restore_swapped();
+        return fail<KVBlockId>(StatusCode::OutOfMemory, "failed to register kv swap handler");
+    }
+
     ReadOp op;
     op.fd = pager_file_.fd();
     op.offset = nvme_offset;
     op.bytes = swap_stride_;
     op.dst = staging_buffer_.get();
-    op.tag = static_cast<std::uint64_t>(found->second + 1);
+    op.tag = flight->tag;
     const Status submitted = pager_->submit(std::span<const ReadOp>(&op, 1));
     if (!submitted) {
+        deactivate();
+        pager_->unregister_result_handler(handler_id);
+        restore_swapped();
         return Result<KVBlockId>::error(submitted);
     }
+
     ReadResult result;
-    bool got = false;
-    for (int guard = 0; guard < 10000 && !got; ++guard) {
-        std::array<ReadResult, 4> pending{};
-        auto chunk = pager_->wait(pending, 5000);
-        if (!chunk) {
-            return Result<KVBlockId>::error(chunk.status());
-        }
-        for (const ReadResult& r : *chunk) {
-            if (r.tag == op.tag) {
-                result = r;
-                got = true;
-            }
-        }
-        // An empty chunk is just a wait timeout; keep waiting (bounded by
-        // the guard) until the result lands.
+    {
+        std::unique_lock lock(flight->mutex);
+        flight->cv.wait(lock, [&flight] { return flight->done; });
+        result = flight->result;
     }
-    if (!got || !result.status) {
-        return fail<KVBlockId>(StatusCode::IoError, "kv swap read failed");
-    }
-    if (result.bytes < record_bytes_) {
+    pager_->unregister_result_handler(handler_id);
+    deactivate();
+
+    std::lock_guard lock(mutex_);
+    Entry& entry = entries_[entry_index];
+    if (!result.status || result.bytes < record_bytes_) {
+        hot_free_[layer].push_back(local_slot);
+        if (entry.state == BlockState::Loading) {
+            entry.state = BlockState::Swapped;
+        }
+        if (!result.status) {
+            return fail<KVBlockId>(StatusCode::IoError, "kv swap read failed");
+        }
         return fail<KVBlockId>(StatusCode::IoError, "kv swap read returned a short page");
     }
-
-    auto& free_list = hot_free_[entry.layer];
-    if (free_list.empty()) {
-        return fail<KVBlockId>(StatusCode::OutOfMemory, "kv hot pool exhausted for layer");
-    }
-    const std::int32_t local_slot = free_list.back();
-    free_list.pop_back();
-    const std::int32_t global_slot =
-        static_cast<std::int32_t>(static_cast<std::uint64_t>(entry.layer) * slots_per_layer_ +
-                                  static_cast<std::uint64_t>(local_slot));
+    // The entry is still Loading here: get() rejects it, append()/
+    // swap_out() reject it, free() no-ops on it, and a concurrent
+    // swap_in of the same block was rejected above.
     std::memcpy(record_ptr(global_slot), staging_buffer_.get(), record_bytes_);
     entry.hot_slot = global_slot;
     entry.state = BlockState::Resident;
@@ -708,7 +802,10 @@ void KVStore::free(KVBlockId id) {
         return;
     }
     Entry& entry = entries_[id.value - 1];
-    if (entry.state == BlockState::Freed) {
+    if (entry.state == BlockState::Freed || entry.state == BlockState::Loading) {
+        // Loading: a swap_in is in flight on another thread; freeing
+        // now would corrupt its commit. No-op until the load settles
+        // (see the header threading note).
         return;
     }
     if (entry.state == BlockState::Resident) {

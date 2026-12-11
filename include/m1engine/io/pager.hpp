@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -61,6 +62,27 @@ struct PagerStats {
 // an internal deque; retrieve them with `wait`, which may return
 // fewer than were submitted, so callers loop.
 //
+// Result handlers (demultiplexing): completion routing is shared by
+// every Pager user, so a caller that needs only its own results must
+// NOT call `wait` in a loop and discard foreign tags -- `wait`
+// destructively pops, and dropping a result loses it for its owner.
+// Instead, register a handler with `register_result_handler`; a
+// dedicated dispatcher thread offers each completion to the handlers
+// in registration order (first handler returning true claims the
+// result; it never reaches the `wait` queue). Unhandled results go
+// to the `wait` queue unchanged, in completion order. Handlers run
+// on the dispatcher thread, never on pool workers, and outside the
+// pager's internal lock; an exception escaping a handler is caught
+// by the pager and treated as "not handled". Handler registration
+// id 0 is the failure value (empty handler, uninitialized pager, or
+// allocation failure); `unregister_result_handler` removes a
+// registration and is a no-op for unknown ids. Unregistration does
+// not wait for an invocation already in flight on the dispatcher
+// thread: handlers must therefore tolerate late calls after
+// unregistration and refuse them (return false) via their own
+// shared-state guard. Register before submitting the operations a
+// handler claims, with tags namespaced away from other users' tags.
+//
 // Worker threads run at utility QoS, or background QoS under the
 // Background policy (see `create`). Reading continues after a failed
 // operation; a short read at end of file completes that single
@@ -104,9 +126,30 @@ public:
     // span with Ok immediately.
     Result<std::span<ReadResult>> wait(std::span<ReadResult> out, std::uint32_t timeout_ms);
 
-    // Blocks until every submitted operation has completed. Results
-    // remain retrievable via `wait` afterwards, and the pager stays
-    // usable for further submissions. Idempotent.
+    // Handler claimed by a completion on the dispatcher thread. Return
+    // true to claim the result (it then never reaches `wait`); false to
+    // pass it to the next handler / the `wait` queue. Invoked outside
+    // the pager's internal lock; exceptions are caught by the pager and
+    // treated as false. Must tolerate late calls after unregistration.
+    using ResultHandler = std::function<bool(const ReadResult&)>;
+
+    // Registers `handler` at the end of the handler list (handlers are
+    // tried in registration order) and returns its nonzero registration
+    // id, or 0 on failure (empty handler, uninitialized pager,
+    // allocation failure). Safe to call from any thread. The handler
+    // must stay valid until `unregister_result_handler` returns.
+    [[nodiscard]] std::uint64_t register_result_handler(ResultHandler handler);
+
+    // Removes the registration with `id`; unknown ids are a no-op. Does
+    // not wait for a dispatcher invocation already in flight (see the
+    // class comment). Safe to call from any thread.
+    void unregister_result_handler(std::uint64_t id);
+
+    // Blocks until every submitted operation has completed and its
+    // result has been routed (claimed by a handler or queued for
+    // `wait`). Results nobody claimed remain retrievable via `wait`
+    // afterwards, and the pager stays usable for further submissions.
+    // Idempotent.
     Status drain();
 
     // Snapshot of cumulative and current counters. `submitted`,
@@ -117,11 +160,13 @@ public:
     // in-flight operation count. Safe to call from any thread.
     [[nodiscard]] PagerStats stats() const;
 
-    // Stops the worker pool. A worker finishes the operation it is
-    // currently running, then exits; operations still queued are
-    // abandoned, since no observer remains once destruction begins.
-    // Joins every worker cleanly. The pager must not be used
-    // concurrently with its own destruction.
+    // Stops the worker pool and the dispatcher thread. A worker
+    // finishes the operation it is currently running, then exits;
+    // operations still queued are abandoned, since no observer remains
+    // once destruction begins. Joins every thread cleanly. The pager
+    // must not be used concurrently with its own destruction, and any
+    // results claimed by handlers already in flight complete on the
+    // dispatcher thread before the join returns.
     ~Pager();
 
     Pager(const Pager&) = delete;

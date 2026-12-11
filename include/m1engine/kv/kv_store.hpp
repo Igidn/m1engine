@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -72,14 +73,27 @@ class Manifest;
 // packed hot slot), because Pager destinations must be 4 KiB-aligned.
 //
 // Thread ownership: alloc/append/swap_out/swap_in/free are mutation
-// operations and must be called from the single scheduler thread (swap_in
-// also blocks on the pager while holding the internal lock, which
-// serializes it against everything else). get() and stats() are safe to
-// call from the graph thread once a block is resident: they take the
-// internal mutex briefly. A KVPageView borrows hot-pool storage and is
-// invalidated by swap_out/free of that block (and the storage may then be
-// reused by another block); the caller must not hold a view across those
-// calls. block_table() spans are invalidated by the next mutation of that
+// operations and must be called from the single scheduler thread.
+// swap_in marks its block Loading and reserves a hot slot under the
+// internal mutex, then DROPS that mutex for the pager read: it registers
+// a short-lived Pager result handler (namespaced tag, shared result
+// slot) and blocks only its own caller on a condition variable, so
+// get()/stats() on other blocks are not stalled behind a swap-in.
+// While a block is Loading, get()/append()/swap_out() on it fail
+// cleanly (InvalidArgument, not resident), a concurrent swap_in of the
+// same block fails the same way rather than joining, and free() on it
+// is a no-op until the load settles. The single staging buffer is
+// serialized by a dedicated staging mutex (held across the read and
+// the commit memcpy; lock order is staging mutex -> internal mutex,
+// and no path takes the staging mutex while holding the internal
+// mutex -- swap_out's staging use is under the internal mutex but is
+// scheduler-thread-only, serialized against swap_in by the mutation
+// contract above). get() and stats() are safe to call from the graph
+// thread once a block is resident: they take the internal mutex
+// briefly. A KVPageView borrows hot-pool storage and is invalidated by
+// swap_out/free of that block (and the storage may then be reused by
+// another block); the caller must not hold a view across those calls.
+// block_table() spans are invalidated by the next mutation of that
 // (layer, seq) table.
 //
 // Block identity: KVBlockId values are unique, non-zero, never reused
@@ -88,6 +102,10 @@ class Manifest;
 // position (indices never shift). alloc requires token_index to equal the
 // current table size for (layer, seq) -- sequential append semantics;
 // out-of-order or replayed indices are InvalidArgument.
+//
+// Sequence teardown/reset is deferred to a later task: until then a
+// sequence's table only grows, freed entries stay as tombstones
+// forever, and there is no reset that reclaims a (layer, seq) table.
 // ---------------------------------------------------------------------------
 
 struct KVBlockId {
@@ -222,14 +240,20 @@ public:
     // block keeps its swap copy until freed or re-appended. If the block
     // is already resident this is an Ok no-op returning its id.
     // NotFound when no live block owns that offset; InvalidArgument for
-    // an unaligned/out-of-range offset or a layer mismatch; OutOfMemory
-    // when the layer's hot partition is full (block stays swapped).
+    // an unaligned/out-of-range offset, a layer mismatch, or a block
+    // whose swap-in is already in flight; OutOfMemory when the layer's
+    // hot partition is full -- checked BEFORE any pager IO, so a failed
+    // swap_in issues no read and leaves pager/KV swap byte counters
+    // unchanged (block stays swapped). The read itself is demultiplexed
+    // through a registered Pager result handler with a namespaced tag;
+    // foreign completions are never consumed or dropped.
     [[nodiscard]] Result<KVBlockId> swap_in(layer_id layer, std::uint64_t nvme_offset);
 
     // Releases the block: frees its hot slot if resident and its swap
     // slot if swapped, marks it Freed and leaves a 0 tombstone in its
     // block table (the table keeps its size; later allocs append at the
-    // end). Idempotent no-op for invalid, unknown, or already-freed ids.
+    // end). Idempotent no-op for invalid, unknown, already-freed, or
+    // currently-Loading (swap-in in flight) ids.
     // Freeing a resident block that was never swapped discards its data;
     // swap_out first if the contents must survive.
     void free(KVBlockId id);
@@ -255,7 +279,9 @@ public:
     [[nodiscard]] std::uint32_t swap_page_bytes() const noexcept { return swap_stride_; }
 
 private:
-    enum class BlockState : std::uint8_t { Resident, Swapped, Freed };
+    // Loading: a swap_in read is in flight (internal mutex dropped).
+    // Visible to get()/stats() concurrently; mutations reject or no-op.
+    enum class BlockState : std::uint8_t { Resident, Swapped, Loading, Freed };
 
     struct Entry {
         layer_id layer = 0;
@@ -298,6 +324,12 @@ private:
 
     KVStats stats_{};
     mutable std::mutex mutex_;
+    // Serializes swap_in staging-buffer use across the pager read and
+    // the commit memcpy. Lock order: staging_mutex_ -> mutex_.
+    mutable std::mutex staging_mutex_;
+    // Namespaced swap_in pager tags: (1 << 61) + per-store counter, so a
+    // KV tag can never collide with a foreign user's tag.
+    std::atomic<std::uint64_t> next_swap_tag_{std::uint64_t{1} << 61};
 };
 
 }  // namespace m1engine

@@ -232,6 +232,25 @@ void test_quant_helpers() {
     CHECK(s, kv_float_to_half(std::ldexp(1.0f, -25)) == 0x0000);
     CHECK(s, kv_float_to_half(3.0f * std::ldexp(1.0f, -25)) == 0x0002);
     CHECK(s, kv_float_to_half(std::ldexp(1.0f, -14)) == 0x0400);
+    // Tiny magnitudes far below the 2^-25 rounding threshold must give
+    // signed zero (regression: shift >= 32 UB in the subnormal path).
+    CHECK(s, kv_float_to_half(1e-10f) == 0x0000);
+    CHECK(s, kv_float_to_half(-1e-10f) == 0x8000);
+    CHECK(s, kv_float_to_half(1e-20f) == 0x0000);
+    CHECK(s, kv_float_to_half(1e-30f) == 0x0000);
+    CHECK(s, kv_float_to_half(-1e-30f) == 0x8000);
+    // Boundary at 2^-25 (half of the smallest subnormal 2^-24): exact tie
+    // rounds to even zero; one float ulp above rounds to the smallest
+    // subnormal; quotients in [2^-25, 2^-24) round to nearest, ties even.
+    const float half_min_sub = std::ldexp(1.0f, -25);
+    CHECK(s, kv_float_to_half(std::nextafterf(half_min_sub, INFINITY)) == 0x0001);
+    CHECK(s, kv_float_to_half(std::nextafterf(half_min_sub, -INFINITY)) == 0x0000);
+    CHECK(s, kv_float_to_half(std::nextafterf(-half_min_sub, INFINITY)) == 0x8000);
+    CHECK(s, kv_float_to_half(std::nextafterf(-half_min_sub, -INFINITY)) == 0x8001);
+    CHECK(s, kv_float_to_half(1.5f * half_min_sub) == 0x0001);  // 0.75 units
+    CHECK(s, kv_float_to_half(5.0f * half_min_sub) == 0x0002);  // 2.5 tie -> even
+    CHECK(s, kv_float_to_half(7.0f * half_min_sub) == 0x0004);  // 3.5 tie -> even
+    CHECK(s, kv_float_to_half(3.0f * std::ldexp(1.0f, -24)) == 0x0003);
     CHECK(s, kv_half_to_float(0x0001) == std::ldexp(1.0f, -24));
     CHECK(s, kv_half_to_float(0x7BFF) == 65504.0f);
     const double small_err =
@@ -427,6 +446,10 @@ void test_fp16_store(MetalContext& context, const std::filesystem::path& root) {
     k[3] = 1e-4f;
     k[4] = std::numeric_limits<float>::infinity();
     k[5] = -1234.5f;
+    k[6] = 1e-10f;   // tiny: must store as +0
+    k[7] = -1e-10f;  // tiny: must store as -0
+    k[8] = std::nextafterf(std::ldexp(1.0f, -25), INFINITY);  // -> smallest subnormal
+    k[9] = std::ldexp(1.0f, -25);  // exact tie -> +0
     v[0] = -65504.0f;
     v[1] = std::ldexp(1.0f, -14);
     CHECK(s, fx.store->append(2, *id, k, v).is_ok());
@@ -443,6 +466,10 @@ void test_fp16_store(MetalContext& context, const std::filesystem::path& root) {
     }
     CHECK(s, got_k[0] == 65504.0f);
     CHECK(s, std::signbit(got_k[1]) && got_k[1] == 0.0f);
+    CHECK(s, got_k[6] == 0.0f && !std::signbit(got_k[6]));       // 1e-10 -> +0
+    CHECK(s, got_k[7] == 0.0f && std::signbit(got_k[7]));        // -1e-10 -> -0
+    CHECK(s, got_k[8] == std::ldexp(1.0f, -24));                 // just above tie
+    CHECK(s, got_k[9] == 0.0f && !std::signbit(got_k[9]));       // exact tie -> +0
     CHECK(s, std::isinf(got_k[4]));
 
     // Swap round-trip is byte-identical in FP16 mode too.
@@ -486,7 +513,13 @@ void test_overflow(MetalContext& context, const std::filesystem::path& root) {
 
     auto offset0 = fx.store->swap_offset(0, ids[0]);
     CHECK(s, offset0.has_value());
+    // Failed swap_in (hot full) must issue no pager read at all: pager
+    // bytes_out and KV swap_bytes_read both stay unchanged.
+    const auto pager_bytes_before = fx.pager->stats().bytes_out;
+    const auto kv_read_before = fx.store->stats().swap_bytes_read;
     CHECK(s, fx.store->swap_in(0, *offset0).status().code == StatusCode::OutOfMemory);
+    CHECK(s, fx.pager->stats().bytes_out == pager_bytes_before);
+    CHECK(s, fx.store->stats().swap_bytes_read == kv_read_before);
     CHECK(s, !fx.store->get(0, ids[0]));  // still swapped after failed swap_in
 
     CHECK(s, fx.store->swap_out(0, ids[1]).is_ok());
@@ -501,6 +534,63 @@ void test_overflow(MetalContext& context, const std::filesystem::path& root) {
     CHECK(s, stats.resident_blocks == 0 && stats.swapped_blocks == 0);
     CHECK(s, stats.hot_slots_used == 0 && stats.swap_slots_used == 0);
     std::printf("PASS: hot-pool overflow (swap_out frees a slot, swap_in needs one)\n");
+}
+
+void test_swap_edges(MetalContext& context, const std::filesystem::path& root) {
+    const char* s = "swap-edges";
+    KVConfig config{};
+    config.hot_pool_bytes = 512u << 10;
+    config.swap_bytes = 8192;  // exactly two swap pages
+    Fixture fx = make_fixture(context, root, 8, config);
+
+    auto a = fx.alloc(0, 11, 0);
+    auto b = fx.alloc(0, 11, 1);
+    CHECK(s, a.has_value() && b.has_value());
+    append_pattern(*fx.store, 0, *a, 0);
+    append_pattern(*fx.store, 0, *b, 1);
+    CHECK(s, fx.store->swap_out(0, *a).is_ok());
+    auto offset_a = fx.store->swap_offset(0, *a);
+    CHECK(s, offset_a.has_value());
+    CHECK(s, fx.store->swap_out(0, *b).is_ok());
+    auto offset_b = fx.store->swap_offset(0, *b);
+    CHECK(s, offset_b.has_value() && *offset_b != *offset_a);
+    CHECK(s, fx.store->stats().swap_slots_used == 2);
+
+    // Swap exhaustion: third swap_out fails OutOfMemory, block stays
+    // resident and readable.
+    auto c = fx.alloc(0, 11, 2);
+    CHECK(s, c.has_value());
+    append_pattern(*fx.store, 0, *c, 2);
+    CHECK(s, fx.store->swap_out(0, *c).code == StatusCode::OutOfMemory);
+    check_page_matches_pattern(*fx.store, 0, *c, 2, true);
+    CHECK(s, fx.store->stats().swap_slots_used == 2);
+    CHECK(s, fx.store->stats().resident_blocks == 1);
+    CHECK(s, fx.store->stats().swapped_blocks == 2);
+
+    // Freeing a swapped block returns its slot; the next swap_out
+    // reuses it (same offset) and its contents round-trip.
+    fx.store->free(*a);
+    CHECK(s, fx.store->stats().swap_slots_used == 1);
+    CHECK(s, fx.store->swap_out(0, *c).is_ok());
+    auto offset_c = fx.store->swap_offset(0, *c);
+    CHECK(s, offset_c.has_value() && *offset_c == *offset_a);
+    CHECK(s, fx.store->stats().swap_slots_used == 2);
+    auto back_c = fx.store->swap_in(0, *offset_c);
+    CHECK(s, back_c.has_value() && *back_c == *c);
+    check_page_matches_pattern(*fx.store, 0, *c, 2, true);
+
+    // Clean-copy no-write: swap_out right after swap_in (no append)
+    // issues no write, so swap_bytes_written is unchanged.
+    const auto written_before = fx.store->stats().swap_bytes_written;
+    CHECK(s, fx.store->swap_out(0, *c).is_ok());
+    CHECK(s, fx.store->stats().swap_bytes_written == written_before);
+
+    fx.store->free(*b);
+    fx.store->free(*c);
+    const KVStats stats = fx.store->stats();
+    CHECK(s, stats.resident_blocks == 0 && stats.swapped_blocks == 0);
+    CHECK(s, stats.swap_slots_used == 0 && stats.hot_slots_used == 0);
+    std::printf("PASS: swap edges (exhaustion, slot reuse, clean-copy no-write)\n");
 }
 
 void test_create_errors(MetalContext& context, const std::filesystem::path& root) {
@@ -664,6 +754,35 @@ void test_big_metadata(MetalContext& context, const std::filesystem::path& root)
         CHECK(s, fx.store->swap_out(spot.layer, spot.id).is_ok());
     }
 
+    // Sampled content verification across the whole table: swap in a
+    // rotating sample (>= 100 blocks spread over layers/tokens), verify
+    // contents against the regenerated pattern, then swap back out with
+    // the clean copy (no rewrite).
+    {
+        std::size_t sampled = 0;
+        const auto sample_one = [&](layer_id layer, std::uint32_t token) {
+            const KVBlockId id = fx.store->block_table(layer, 42)[token];
+            CHECK(s, id.value != 0);
+            auto offset = fx.store->swap_offset(layer, id);
+            CHECK(s, offset.has_value());
+            auto back = fx.store->swap_in(layer, *offset);
+            CHECK(s, back.has_value() && *back == id);
+            check_page_matches_pattern(*fx.store, layer, id, token, true);
+            CHECK(s, fx.store->swap_out(layer, id).is_ok());
+            ++sampled;
+        };
+        for (std::uint32_t token = 0; token < kTokensPerLayer; token += 97) {
+            sample_one(0, token);
+        }
+        for (layer_id layer = 1; layer < kLayers; ++layer) {
+            for (std::uint32_t token = 0; token < kTokensPerLayer; token += 997) {
+                sample_one(layer, token);
+            }
+        }
+        CHECK(s, sampled >= 100);
+        std::printf("PASS: sampled %zu of 100000 blocks verified on swap_in\n", sampled);
+    }
+
     // Free everything; all counters return to zero.
     for (layer_id layer = 0; layer < kLayers; ++layer) {
         const std::vector<KVBlockId> ids(fx.store->block_table(layer, 42).begin(),
@@ -705,6 +824,7 @@ int main() {
     test_quant_helpers();
     test_nvfp4_store(*context, root);
     test_fp16_store(*context, root);
+    test_swap_edges(*context, root);
     test_overflow(*context, root);
     test_create_errors(*context, root);
     test_cycles(*context, root);
